@@ -1,0 +1,12 @@
+/target/
+growth_output/
+output_growth/
+*.pyc
+__pycache__/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.rsync
+*.seed
