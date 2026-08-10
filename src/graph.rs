@@ -63,6 +63,7 @@ pub enum TissueType {
     /// Root tissue - future sink module
     Root,
     /// Vascular tissue - future specialized transport
+    #[allow(dead_code)]
     Vascular,
     /// Fruit — strong auxin/carbon sink, low transpiration (Ca deficiency risk)
     Fruit,
@@ -127,6 +128,14 @@ pub struct TissueNode {
     pub stage: OrganStage,
     /// Effective leaf/transpiring surface area (mm²); 0 for non-leaf organs
     pub leaf_area: f64,
+    /// Accumulated curvature (rad/mm) for gravitropism-proprioception model
+    pub curvature: f64,
+    /// Gravitropic set-point angle (radians from vertical). 0 = straight up, π/2 = horizontal
+    pub gravitropic_set_point: f64,
+    /// Branch order: 0 = main stem, 1 = first-order branch, 2 = second-order, etc.
+    pub branch_order: usize,
+    /// Remaining elongation zone time (seconds). When 0, node stops sensing gravity
+    pub elongation_zone_remaining: f64,
 }
 
 impl TissueNode {
@@ -159,6 +168,10 @@ impl TissueNode {
             age: 0.0,
             stage,
             leaf_area: if tissue_type == TissueType::LeafPrimordium { 0.01 } else { 0.0 },
+            curvature: 0.0,
+            gravitropic_set_point: 0.0,
+            branch_order: 0,
+            elongation_zone_remaining: if tissue_type == TissueType::Meristem { 30.0 } else { 5.0 },
         }
     }
 
@@ -194,6 +207,21 @@ impl TissueNode {
 
     pub fn with_leaf_area(mut self, area: f64) -> Self {
         self.leaf_area = area;
+        self
+    }
+
+    pub fn with_gravitropic_set_point(mut self, angle_rad: f64) -> Self {
+        self.gravitropic_set_point = angle_rad;
+        self
+    }
+
+    pub fn with_branch_order(mut self, order: usize) -> Self {
+        self.branch_order = order;
+        self
+    }
+
+    pub fn with_elongation_zone(mut self, seconds: f64) -> Self {
+        self.elongation_zone_remaining = seconds;
         self
     }
 }
@@ -381,7 +409,7 @@ impl PlantGraph {
                 (e, self.graph[e].transporter_strength, s.index(), t.index())
             })
             .collect();
-        edges.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        edges.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         edges
     }
 

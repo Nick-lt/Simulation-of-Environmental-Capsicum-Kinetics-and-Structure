@@ -47,25 +47,6 @@ pub fn update_stress_factors(
     }
 }
 
-/// Get effective degradation rate adjusted by stress factor.
-///
-/// Under stress, degradation accelerates: eff_degradation = base_rate * (2.0 - stress_factor)
-pub fn effective_degradation(base_rate: f64, stress: f64) -> f64 {
-    base_rate * (2.0 - stress)
-}
-
-/// Get effective production rate adjusted by stress factor.
-///
-/// Under stress, production drops: eff_production = base_rate * stress_factor
-pub fn effective_production(base_rate: f64, stress: f64) -> f64 {
-    base_rate * stress
-}
-
-/// Get effective extension length (for growth) adjusted by stress factor.
-pub fn effective_growth(base_extension: f64, stress: f64) -> f64 {
-    base_extension * (0.3 + 0.7 * stress)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

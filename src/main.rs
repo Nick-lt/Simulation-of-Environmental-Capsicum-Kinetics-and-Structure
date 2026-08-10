@@ -138,18 +138,24 @@ enum Commands {
         /// Branch angle from main axis in degrees
         #[arg(long, default_value_t = 45.0)]
         branch_angle_deg: f64,
-        /// Gravitropic PIN polarization sensitivity (0 = off)
-        #[arg(long, default_value_t = 0.0)]
-        gravitropic_sensitivity_pin: f64,
-        /// Gravitropic growth curvature sensitivity (0 = off)
-        #[arg(long, default_value_t = 0.0)]
-        gravitropic_sensitivity_growth: f64,
+        /// Graviceptive sensitivity β (dκ/dt = β·sin(θ − θ_target) − γ·κ)
+        #[arg(long, default_value_t = 3.0)]
+        graviceptive: f64,
+        /// Proprioceptive sensitivity γ — must be > 1 for stability (dκ/dt = β·sin(θ − θ_target) − γ·κ)
+        #[arg(long, default_value_t = 3.0)]
+        proprioceptive: f64,
+        /// Elongation zone length (mm) for B = β·Lgz/γ (target: 2–5)
+        #[arg(long, default_value_t = 3.0)]
+        elongation_zone_length_mm: f64,
         /// Hill coefficient (for hill feedback)
         #[arg(long, default_value_t = 2.0)]
         hill_n: f64,
         /// Sigmoid width (for sigmoid feedback)
         #[arg(long, default_value_t = 0.1)]
         sigmoid_w: f64,
+        /// Use root growth model (apical-sensing AC, gravitropism toward gravity)
+        #[arg(long, default_value_t = false)]
+        root: bool,
     },
 }
 
@@ -165,6 +171,8 @@ enum Preset {
     BinaryTree,
     /// 5x5 grid tissue
     Grid,
+    /// Growing root (apical-sensing AC model, gravitropism toward gravity)
+    Root,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
@@ -183,9 +191,10 @@ fn build_preset(preset: Preset, params: SimulationParams) -> PlantGraph {
     match preset {
         Preset::Linear3 => preset_graphs::linear_3_node(params),
         Preset::YShaped => preset_graphs::y_shaped_5_node(params),
-        Preset::ApicalBud => preset_graphs::apical_bud_8_node(params),
+        Preset::ApicalBud => preset_graphs::apical_bud_7_node(params),
         Preset::BinaryTree => preset_graphs::generate_binary_tree(3, params),
         Preset::Grid => preset_graphs::generate_grid_tissue(5, 5, params),
+        Preset::Root => preset_graphs::growing_root_2_node(params),
     }
 }
 
@@ -386,10 +395,12 @@ fn main() {
             new_edge_strength,
             branch_interval,
             branch_angle_deg,
-            gravitropic_sensitivity_pin,
-            gravitropic_sensitivity_growth,
+            graviceptive,
+            proprioceptive,
+            elongation_zone_length_mm,
             hill_n,
             sigmoid_w,
+            root,
         } => {
             println!("═══════════════════════════════════════════════════════════");
             println!("  Capsicum FSPM — Dynamic Growth Simulation");
@@ -400,8 +411,23 @@ fn main() {
             if branch_interval > 0 {
                 println!("  Branching: every {} events, angle={}°", branch_interval, branch_angle_deg);
             }
-            if gravitropic_sensitivity_pin > 0.0 || gravitropic_sensitivity_growth > 0.0 {
-                println!("  Gravitropism: PIN={}, growth={}", gravitropic_sensitivity_pin, gravitropic_sensitivity_growth);
+            if root {
+                let eta = graviceptive * elongation_zone_length_mm / capsicum_fspm::gravitropism::root_params::RADIUS_UM * 1000.0;
+                println!("  Root mode: apical-sensing AC model (Moulia et al.)");
+                println!("  Gravitropism: β={}, γ={}, η={:.2}, r={:.0}μm, Lgz={:.2}mm",
+                    graviceptive, proprioceptive, eta,
+                    capsicum_fspm::gravitropism::root_params::RADIUS_UM,
+                    elongation_zone_length_mm);
+            } else if graviceptive > 0.0 {
+                let b = graviceptive * elongation_zone_length_mm / proprioceptive;
+                let tc = 1.0 / proprioceptive;
+                println!("  Gravitropism: β={}, γ={}, B={:.2}, Tc={:.1}s", graviceptive, proprioceptive, b, tc);
+                if proprioceptive <= 1.0 {
+                    println!("  WARNING: γ ≤ 1 — unstable (ACĖ model requires γ > 1)");
+                }
+                if !(2.0..=5.0).contains(&b) {
+                    println!("  NOTE: B={:.1} outside literature range 2–5", b);
+                }
             }
             println!("  Output dir: {}", output.display());
             println!("═══════════════════════════════════════════════════════════\n");
@@ -416,7 +442,18 @@ fn main() {
                 seed,
             };
 
-            let mut graph = preset_graphs::growing_apex_2_node(params);
+            // Use literature-backed root parameters when --root is specified
+            let (mut graph, graviceptive, proprioceptive, elongation_zone_length_mm) = if root {
+                let graph = preset_graphs::growing_root_2_node(params);
+                (
+                    graph,
+                    capsicum_fspm::gravitropism::root_params::GRAVICEPTIVE,
+                    capsicum_fspm::gravitropism::root_params::PROPRIOCEPTIVE,
+                    capsicum_fspm::gravitropism::root_params::GROWTH_ZONE_MM,
+                )
+            } else {
+                (preset_graphs::growing_apex_2_node(params), graviceptive, proprioceptive, elongation_zone_length_mm)
+            };
 
             if let Some(s) = seed {
                 graph.perturb_auxin(0.05, s);
@@ -431,8 +468,9 @@ fn main() {
                 new_edge_strength,
                 branch_interval: if branch_interval > 0 { Some(branch_interval) } else { None },
                 branch_angle: branch_angle_deg.to_radians(),
-                gravitropic_sensitivity_pin,
-                gravitropic_sensitivity_growth,
+                graviceptive,
+                proprioceptive,
+                elongation_zone_length_mm,
                 gravity_vector: capsicum_fspm::gravitropism::DEFAULT_GRAVITY,
                 soil: capsicum_fspm::nutrients::SoilConcentration::default(),
                 fruit_interval: None,

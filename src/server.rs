@@ -5,7 +5,6 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 
@@ -57,7 +56,7 @@ fn build_feedback(p: &FeedbackParams) -> Result<FeedbackFunction, String> {
         }),
         "piecewise" => Ok(FeedbackFunction::PiecewiseLinear {
             k_low: p.feedback_k * 0.5,
-            k_high: p.feedback_k,
+            k_high: p.feedback_k * 1.5,
         }),
         other => Err(format!(
             "Unknown feedback type: {other}. Use: quadratic, hill, sigmoid, piecewise"
@@ -96,8 +95,9 @@ pub struct GrowRequest {
     pub new_edge_strength: Option<f64>,
     pub branch_interval: Option<usize>,
     pub branch_angle_deg: Option<f64>,
-    pub gravitropic_sensitivity_pin: Option<f64>,
-    pub gravitropic_sensitivity_growth: Option<f64>,
+    pub graviceptive: Option<f64>,
+    pub proprioceptive: Option<f64>,
+    pub elongation_zone_length_mm: Option<f64>,
     pub soil_n: Option<f64>,
     pub soil_p: Option<f64>,
     pub soil_k: Option<f64>,
@@ -196,7 +196,7 @@ fn build_graph_preset(preset: &str, params: SimulationParams) -> Result<PlantGra
     match preset {
         "linear3" | "linear-3" | "linear_3_node" => Ok(preset_graphs::linear_3_node(params)),
         "y-shaped" | "y_shaped_5_node" => Ok(preset_graphs::y_shaped_5_node(params)),
-        "apical-bud" | "apical_bud_8_node" => Ok(preset_graphs::apical_bud_8_node(params)),
+        "apical-bud" | "apical_bud_7_node" => Ok(preset_graphs::apical_bud_7_node(params)),
         "growing-apex" | "growing_apex_2_node" => Ok(preset_graphs::growing_apex_2_node(params)),
         other => Err(format!(
             "Unknown preset: {other}. Use: linear3, y-shaped, apical-bud, growing-apex"
@@ -216,7 +216,7 @@ fn compute_metrics(result: &crate::simulation::SimulationResult) -> Vec<MetricsP
             0.0
         } else {
             let mut sorted = edge_slice.to_vec();
-            sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+            sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
             let mx = sorted[0];
             let second = sorted[1];
             if mx < 1e-9 {
@@ -356,8 +356,9 @@ async fn handle_grow(
         new_edge_strength: req.new_edge_strength.unwrap_or(0.1),
         branch_interval: req.branch_interval.filter(|&i| i > 0),
         branch_angle: req.branch_angle_deg.unwrap_or(45.0).to_radians(),
-        gravitropic_sensitivity_pin: req.gravitropic_sensitivity_pin.unwrap_or(0.0),
-        gravitropic_sensitivity_growth: req.gravitropic_sensitivity_growth.unwrap_or(0.0),
+        graviceptive: req.graviceptive.unwrap_or(3.0),
+        proprioceptive: req.proprioceptive.unwrap_or(3.0).max(1.01),
+        elongation_zone_length_mm: req.elongation_zone_length_mm.unwrap_or(3.0),
         gravity_vector: crate::gravitropism::DEFAULT_GRAVITY,
         soil: crate::nutrients::SoilConcentration {
             nitrogen: req.soil_n.unwrap_or(5.0),
@@ -414,7 +415,7 @@ async fn handle_presets() -> Json<serde_json::Value> {
         "presets": [
             {"id": "linear3", "label": "Linear (3 nodes)"},
             {"id": "y-shaped", "label": "Y-shaped (5 nodes)"},
-            {"id": "apical-bud", "label": "Apical bud (8 nodes)"},
+            {"id": "apical-bud", "label": "Apical bud (7 nodes)"},
             {"id": "growing-apex", "label": "Growing apex (2 nodes, grow mode)"}
         ],
         "feedback_types": [
@@ -434,15 +435,12 @@ pub async fn start(config: ServerConfig) {
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let state = Arc::new(config.clone());
-
     let app = Router::new()
         .route("/api/health", get(handle_health))
         .route("/api/presets", get(handle_presets))
         .route("/api/simulate/run", post(handle_simulate))
         .route("/api/simulate/grow", post(handle_grow))
         .layer(cors)
-        .with_state(state)
         .nest_service("/", ServeDir::new(&config.static_dir));
 
     let addr = format!("{}:{}", config.host, config.port);

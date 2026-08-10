@@ -87,7 +87,7 @@ fn main() {
             preset_graphs::y_shaped_5_node(params)
         }
         GraphType::ApicalBud => {
-            preset_graphs::apical_bud_8_node(params)
+            preset_graphs::apical_bud_7_node(params)
         }
         GraphType::Linear3 => {
             preset_graphs::linear_3_node(params)

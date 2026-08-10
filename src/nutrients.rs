@@ -143,27 +143,33 @@ pub fn advance_nutrient_transport(
         .map(|i| graph.graph[petgraph::graph::NodeIndex::new(i)].nutrients.potassium)
         .collect();
 
-    // Diffusive flux along all edges (both directions — diffusion coefficient is symmetric)
+    // Diffusive flux along all edges — compute all fluxes first, then apply
+    let mut flux_n: Vec<(usize, usize, f64)> = Vec::new();
+    let mut flux_p: Vec<(usize, usize, f64)> = Vec::new();
+    let mut flux_k: Vec<(usize, usize, f64)> = Vec::new();
+
     for edge in graph.graph.edge_indices() {
         let (src, tgt) = graph.graph.edge_endpoints(edge).unwrap();
         let diffusion = graph.graph[edge].diffusion_coefficient;
         let si = src.index();
         let ti = tgt.index();
 
-        let grad_n = n_conc[si] - n_conc[ti];
-        let grad_p = p_conc[si] - p_conc[ti];
-        let grad_k = k_conc[si] - k_conc[ti];
+        flux_n.push((si, ti, diffusion * (n_conc[si] - n_conc[ti]) * dt));
+        flux_p.push((si, ti, diffusion * (p_conc[si] - p_conc[ti]) * dt));
+        flux_k.push((si, ti, diffusion * (k_conc[si] - k_conc[ti]) * dt));
+    }
 
-        let flux_n = diffusion * grad_n * dt;
-        let flux_p = diffusion * grad_p * dt;
-        let flux_k = diffusion * grad_k * dt;
-
-        n_conc[si] -= flux_n;
-        n_conc[ti] += flux_n;
-        p_conc[si] -= flux_p;
-        p_conc[ti] += flux_p;
-        k_conc[si] -= flux_k;
-        k_conc[ti] += flux_k;
+    for (si, ti, f) in &flux_n {
+        n_conc[*si] -= f;
+        n_conc[*ti] += f;
+    }
+    for (si, ti, f) in &flux_p {
+        p_conc[*si] -= f;
+        p_conc[*ti] += f;
+    }
+    for (si, ti, f) in &flux_k {
+        k_conc[*si] -= f;
+        k_conc[*ti] += f;
     }
 
     // Root uptake (Michaelis-Menten) and tissue consumption

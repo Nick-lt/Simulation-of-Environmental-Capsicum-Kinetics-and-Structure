@@ -76,7 +76,8 @@ pub fn y_shaped_5_node(params: SimulationParams) -> PlantGraph {
 
 /// Apical bud with 4 leaf primordia arranged radially
 /// Classic test for phyllotaxis pattern emergence.
-pub fn apical_bud_8_node(params: SimulationParams) -> PlantGraph {
+/// Creates 7 nodes: apex + stem + 4 primordia + base
+pub fn apical_bud_7_node(params: SimulationParams) -> PlantGraph {
     let mut graph = PlantGraph::new(params);
 
     let apex = graph.add_node(
@@ -126,6 +127,32 @@ pub fn apical_bud_8_node(params: SimulationParams) -> PlantGraph {
     );
     graph.add_edge(stem, base, TransportEdge::new(1.0));
     graph.add_edge(base, stem, TransportEdge::new(1.0).with_transporter(0.01));
+
+    graph
+}
+
+/// A growing root: root base + root apical meristem.
+/// Uses the apical-sensing AC model (tip angle only, flipped gravity sign).
+pub fn growing_root_2_node(params: SimulationParams) -> PlantGraph {
+    let mut graph = PlantGraph::new(params);
+
+    // Root base (non-growing anchor)
+    let root_base = graph.add_node(
+        TissueNode::new("root_base", TissueType::Root, [0.0, 0.0, 0.0])
+            .with_degradation(0.2),
+    );
+    // Root apical meristem at the tip — this is the growing point
+    let root_apex = graph.add_node(
+        TissueNode::new("root_apex", TissueType::Meristem, [0.0, 0.0, -0.5])
+            .with_production(1.5)
+            .with_auxin(1.5)
+            .with_elongation_zone(30.0),
+    );
+
+    // Forward edge (from meristem toward base)
+    graph.add_edge(root_apex, root_base, TransportEdge::new(0.5));
+    // Weak reverse edge
+    graph.add_edge(root_base, root_apex, TransportEdge::new(0.5).with_transporter(0.01));
 
     graph
 }
@@ -426,8 +453,8 @@ mod tests {
     }
 
     #[test]
-    fn test_apical_bud_8_node() {
-        let graph = apical_bud_8_node(SimulationParams::default_canalization());
+    fn test_apical_bud_7_node() {
+        let graph = apical_bud_7_node(SimulationParams::default_canalization());
         assert_eq!(graph.node_count(), 7); // apex + stem + 4 primordia + base
     }
 
@@ -451,5 +478,22 @@ mod tests {
         let g2 = generate_random_tree(3, 2, p, 12345);
         assert_eq!(g1.node_count(), g2.node_count());
         assert_eq!(g1.edge_count(), g2.edge_count());
+    }
+
+    #[test]
+    fn test_growing_root_2_node() {
+        let graph = growing_root_2_node(SimulationParams::default_canalization());
+        assert_eq!(graph.node_count(), 2);
+        assert_eq!(graph.edge_count(), 2); // 1 forward + 1 reverse
+
+        // Should have one Root and one Meristem
+        let n_roots = graph.graph.node_indices()
+            .filter(|&i| graph.graph[i].tissue_type == TissueType::Root)
+            .count();
+        let n_meristems = graph.graph.node_indices()
+            .filter(|&i| graph.graph[i].tissue_type == TissueType::Meristem)
+            .count();
+        assert_eq!(n_roots, 1, "Should have 1 root base node");
+        assert_eq!(n_meristems, 1, "Should have 1 root meristem node");
     }
 }

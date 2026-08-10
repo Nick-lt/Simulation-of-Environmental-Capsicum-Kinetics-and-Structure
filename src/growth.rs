@@ -1,12 +1,11 @@
 use crate::feedback::FeedbackFunction;
 use crate::graph::{PlantGraph, TissueNode, TissueType, TransportEdge};
-use crate::gravitropism::{compute_gravitropic_factors, gravitropic_growth_direction};
 use crate::nutrients::{
     advance_calcium_transport, advance_nutrient_transport, ConsumptionRates,
     SoilConcentration, UptakeParams,
 };
 use crate::phenology::{advance_phenology, can_initiate_fruit, initiate_fruit, PhenologyThresholds};
-use crate::simulation::{rk4_step, SimulationResult, StateVector};
+use crate::simulation::{rk4_step, write_state_to_graph, SimulationResult, StateVector};
 use crate::stress::{update_stress_factors, StressThresholds};
 
 /// =============================================================================
@@ -21,11 +20,34 @@ pub struct GrowthConfig {
     pub new_edge_strength: f64,
     pub branch_interval: Option<usize>,
     pub branch_angle: f64,
-    pub gravitropic_sensitivity_pin: f64,
-    pub gravitropic_sensitivity_growth: f64,
+    /// Graviceptive sensitivity (β in Moulia notation): drives bending toward set-point
+    pub graviceptive: f64,
+    /// Proprioceptive sensitivity (γ in Moulia notation): resists curvature, prevents overshoot.
+    /// Must be > 1.0 for stability (ACĖ model hard floor).
+    pub proprioceptive: f64,
+    /// Elongation zone length (mm) for computing dimensionless B = β·Lgz/γ
+    pub elongation_zone_length_mm: f64,
     pub gravity_vector: [f64; 3],
     pub soil: SoilConcentration,
     pub fruit_interval: Option<usize>,
+}
+
+impl GrowthConfig {
+    /// Dimensionless B number: ratio of graviceptive to proprioceptive effects.
+    /// Literature values: 2–5 for most species, range 0–10.
+    pub fn b_number(&self) -> f64 {
+        self.graviceptive * self.elongation_zone_length_mm / self.proprioceptive
+    }
+
+    /// Approximate convergence time (seconds): Tc ≈ 1/γ
+    pub fn convergence_time(&self) -> f64 {
+        1.0 / self.proprioceptive
+    }
+
+    /// Check stability condition: proprioceptive > 1 (ACĖ hard floor).
+    pub fn is_stable(&self) -> bool {
+        self.proprioceptive > 1.0
+    }
 }
 
 impl Default for GrowthConfig {
@@ -37,27 +59,13 @@ impl Default for GrowthConfig {
             new_edge_strength: 0.1,
             branch_interval: None,
             branch_angle: 0.79,
-            gravitropic_sensitivity_pin: 0.0,
-            gravitropic_sensitivity_growth: 0.0,
+            graviceptive: 3.0,
+            proprioceptive: 3.0,
+            elongation_zone_length_mm: 3.0,
             gravity_vector: crate::gravitropism::DEFAULT_GRAVITY,
             soil: SoilConcentration::default(),
             fruit_interval: None,
         }
-    }
-}
-
-/// =============================================================================
-/// STATE-TO-GRAPH SYNC
-/// =============================================================================
-
-/// Write current state vector back into graph node/edge weights.
-pub fn write_state_to_graph(graph: &mut PlantGraph, state: &StateVector) {
-    for (i, node) in graph.graph.node_weights_mut().enumerate() {
-        node.auxin = state.node_concentration(i);
-    }
-    for edge_idx in graph.graph.edge_indices() {
-        let state_idx = state.edge_to_idx[edge_idx.index()];
-        graph.graph[edge_idx].transporter_strength = state.data[state_idx];
     }
 }
 
@@ -117,12 +125,31 @@ pub fn apply_apical_elongation(
     let nd = [dx / dir_len, dy / dir_len, dz / dir_len];
     let dist_parent_old = dir_len;
 
-    // Compute gravitropic growth direction correction
-    let growth_dir = if config.gravitropic_sensitivity_growth > 0.0 {
-        gravitropic_growth_direction(&nd, &config.gravity_vector, config.gravitropic_sensitivity_growth)
-    } else {
-        nd
-    };
+    // Update curvature using gravitropism-proprioception model with GSA:
+    // dκ/dt = α·sin(θ − θ_target) − β·κ
+    let current_curvature = graph.graph[meristem_idx].curvature;
+    let set_point = graph.graph[meristem_idx].gravitropic_set_point;
+    let in_zone = graph.graph[meristem_idx].elongation_zone_remaining > 0.0;
+    let new_curvature = crate::gravitropism::update_curvature(
+        current_curvature,
+        &nd,
+        set_point,
+        config.graviceptive,
+        config.proprioceptive,
+        config.growth_interval,
+        in_zone,
+    );
+    graph.graph[meristem_idx].curvature = new_curvature;
+    // Deplete elongation zone over time
+    graph.graph[meristem_idx].elongation_zone_remaining =
+        (graph.graph[meristem_idx].elongation_zone_remaining - config.growth_interval).max(0.0);
+
+    // Compute set-point direction from GSA and current azimuth
+    let azimuth = nd[1].atan2(nd[0]);
+    let set_point_dir = crate::gravitropism::set_point_direction(set_point, azimuth);
+
+    // Apply accumulated curvature to get new growth direction
+    let growth_dir = crate::gravitropism::apply_curvature(&nd, new_curvature, config.extension_length, &set_point_dir);
 
     // Zero out old direct edges between parent and meristem
     for edge in graph.graph.edge_indices() {
@@ -160,6 +187,116 @@ pub fn apply_apical_elongation(
     );
 
     // new_internode <-> meristem
+    graph.add_edge(
+        meristem_idx,
+        new_node,
+        TransportEdge::new(config.extension_length).with_transporter(config.new_edge_strength),
+    );
+    graph.add_edge(
+        new_node,
+        meristem_idx,
+        TransportEdge::new(config.extension_length).with_transporter(0.01),
+    );
+}
+
+/// =============================================================================
+/// ROOT APICAL ELONGATION (apical-sensing AC model)
+/// =============================================================================
+
+/// Apply root apical elongation using the root-specific gravitropism model.
+///
+/// Uses the apical-sensing AC model where:
+/// - Sensing is at the tip only (θ_tip drives curvature throughout the growth zone)
+/// - Sign on graviceptive term is flipped (root steers TOWARD gravity)
+/// - Curvature is hard-frozen once a node exits the elongation zone
+///
+/// The root grows as a chain of TissueType::Root nodes, with the meristem at the tip.
+pub fn apply_root_elongation(
+    graph: &mut PlantGraph,
+    meristem_idx: petgraph::graph::NodeIndex,
+    config: &GrowthConfig,
+) {
+    let parent = find_downward_parent(graph, meristem_idx);
+
+    let meristem_pos = graph.graph[meristem_idx].position;
+    let meristem_auxin = graph.graph[meristem_idx].auxin;
+    let parent_pos = graph.graph[parent].position;
+
+    let dx = meristem_pos[0] - parent_pos[0];
+    let dy = meristem_pos[1] - parent_pos[1];
+    let dz = meristem_pos[2] - parent_pos[2];
+    let dir_len = (dx * dx + dy * dy + dz * dz).sqrt().max(0.001);
+    let nd = [dx / dir_len, dy / dir_len, dz / dir_len];
+    let dist_parent_old = dir_len;
+
+    // Apical sensing: the tip's angle to gravity drives curvature for the whole growth zone.
+    // This is the key architectural difference from shoots — θ is evaluated once at the tip.
+    let tip_angle = crate::gravitropism::angle_from_vertical(&nd);
+
+    // Update curvature using root-specific model (flipped sign, tip angle only)
+    let current_curvature = graph.graph[meristem_idx].curvature;
+    let in_zone = graph.graph[meristem_idx].elongation_zone_remaining > 0.0;
+    let new_curvature = crate::gravitropism::update_root_curvature(
+        current_curvature,
+        tip_angle,
+        config.graviceptive,
+        config.proprioceptive,
+        config.growth_interval,
+        in_zone,
+    );
+    graph.graph[meristem_idx].curvature = new_curvature;
+
+    // Deplete elongation zone over time
+    graph.graph[meristem_idx].elongation_zone_remaining =
+        (graph.graph[meristem_idx].elongation_zone_remaining - config.growth_interval).max(0.0);
+
+    // Set-point direction: gravity (straight down). Positive curvature bends toward this.
+    let set_point_dir = [0.0, 0.0, -1.0];
+
+    // Apply accumulated curvature to get new growth direction
+    let growth_dir = crate::gravitropism::apply_curvature(
+        &nd,
+        new_curvature,
+        config.extension_length,
+        &set_point_dir,
+    );
+
+    // Zero out old direct edges between parent and meristem
+    for edge in graph.graph.edge_indices() {
+        let (src, tgt) = graph.graph.edge_endpoints(edge).unwrap();
+        if (src == parent && tgt == meristem_idx) || (src == meristem_idx && tgt == parent) {
+            graph.graph[edge].transporter_strength = 0.001;
+            graph.graph[edge].diffusion_coefficient = 0.0;
+        }
+    }
+
+    // New root segment at the old meristem position
+    let new_label = format!("root_seg_{}", graph.node_count());
+    let new_node = graph.add_node(
+        TissueNode::new(&new_label, TissueType::Root, meristem_pos)
+            .with_auxin(meristem_auxin * config.new_node_auxin_fraction),
+    );
+
+    // Move meristem forward in the (possibly corrected) growth direction
+    graph.graph[meristem_idx].position = [
+        meristem_pos[0] + growth_dir[0] * config.extension_length,
+        meristem_pos[1] + growth_dir[1] * config.extension_length,
+        meristem_pos[2] + growth_dir[2] * config.extension_length,
+    ];
+
+    // parent <-> new_root_segment
+    graph.add_edge(
+        new_node,
+        parent,
+        TransportEdge::new(dist_parent_old).with_transporter(config.new_edge_strength),
+    );
+    graph.add_edge(
+        parent,
+        new_node,
+        TransportEdge::new(dist_parent_old).with_transporter(0.01),
+    );
+
+    // new_root_segment <-> meristem
     graph.add_edge(
         meristem_idx,
         new_node,
@@ -264,6 +401,10 @@ pub fn apply_lateral_branching(
             internode_pos[2] + lateral_dir[2] * branch_len,
         ];
 
+        let parent_branch_order = graph.graph[internode].branch_order;
+        let child_branch_order = parent_branch_order + 1;
+        let child_gsa = crate::gravitropism::default_gsa(child_branch_order);
+
         let lateral = graph.add_node(
             TissueNode::new(
                 &format!("lat_{}_{}", side, graph.node_count()),
@@ -271,7 +412,10 @@ pub fn apply_lateral_branching(
                 lateral_pos,
             )
             .with_production(1.5)
-            .with_auxin(0.5),
+            .with_auxin(0.5)
+            .with_branch_order(child_branch_order)
+            .with_gravitropic_set_point(child_gsa)
+            .with_elongation_zone(30.0),
         );
 
         let dist = ((lateral_pos[0] - internode_pos[0]).powi(2)
@@ -354,18 +498,7 @@ pub fn run_simulation_with_growth(
     let stress_thresholds = StressThresholds::default();
 
     for step in 0..n_steps {
-        // Precompute gravitropic factors for PIN polarization
-        let grav_factors = if growth_config.gravitropic_sensitivity_pin > 0.0 {
-            Some(compute_gravitropic_factors(
-                graph,
-                &growth_config.gravity_vector,
-                growth_config.gravitropic_sensitivity_pin,
-            ))
-        } else {
-            None
-        };
-
-        let new_data = rk4_step(graph, &state, feedback, params.dt, grav_factors.as_deref());
+        let new_data = rk4_step(graph, &state, feedback, params.dt, None);
         state.data = new_data;
 
         if growth_step_interval > 0 && (step + 1) % growth_step_interval == 0 {
@@ -380,7 +513,15 @@ pub fn run_simulation_with_growth(
                 .collect();
             for &m in &meristems {
                 if graph.graph.node_weight(m).is_some() {
-                    apply_apical_elongation(graph, m, growth_config);
+                    // Check if this meristem is a root tip (parent is Root tissue)
+                    let parent = find_downward_parent(graph, m);
+                    if graph.graph[parent].tissue_type == TissueType::Root {
+                        // Root elongation uses the apical-sensing AC model
+                        apply_root_elongation(graph, m, growth_config);
+                    } else {
+                        // Shoot elongation uses the standard GSA-based model
+                        apply_apical_elongation(graph, m, growth_config);
+                    }
                 }
             }
 
@@ -507,8 +648,9 @@ mod tests {
             new_edge_strength: 0.1,
             branch_interval: None,
             branch_angle: 0.79,
-            gravitropic_sensitivity_pin: 0.0,
-            gravitropic_sensitivity_growth: 0.0,
+            graviceptive: 0.0,
+            proprioceptive: 0.0,
+            elongation_zone_length_mm: 3.0,
             gravity_vector: crate::gravitropism::DEFAULT_GRAVITY,
             soil: crate::nutrients::SoilConcentration::default(),
             fruit_interval: None,
@@ -519,6 +661,72 @@ mod tests {
         assert_eq!(graph.node_count(), 7,
             "Expected 7 nodes (2 initial + 5 growth), got {}", graph.node_count());
         assert!(result.times.len() > 1);
+    }
+
+    #[test]
+    fn test_apply_root_elongation() {
+        let params = SimulationParams::default_canalization();
+        let mut graph = crate::preset_graphs::growing_root_2_node(params);
+        let config = GrowthConfig {
+            growth_interval: 1.0,
+            extension_length: 0.1,
+            graviceptive: crate::gravitropism::root_params::GRAVICEPTIVE,
+            proprioceptive: crate::gravitropism::root_params::PROPRIOCEPTIVE,
+            ..GrowthConfig::default()
+        };
+
+        assert_eq!(graph.node_count(), 2);
+
+        let apex = graph.graph.node_indices()
+            .find(|&i| graph.graph[i].tissue_type == TissueType::Meristem)
+            .unwrap();
+
+        apply_root_elongation(&mut graph, apex, &config);
+
+        assert_eq!(graph.node_count(), 3, "Should have added one root segment");
+
+        // The new node should be a Root type
+        let has_root_seg = graph.graph.node_indices()
+            .any(|i| graph.graph[i].tissue_type == TissueType::Root);
+        assert!(has_root_seg, "Should have created a Root tissue node");
+
+        // Meristem should have moved (grown)
+        let apex_pos = graph.graph[apex].position;
+        assert!(apex_pos[2] < -0.5, "Root apex should have grown downward, got z={}", apex_pos[2]);
+    }
+
+    #[test]
+    fn test_root_grows_downward() {
+        // Simulate a root for many steps — it should bend toward gravity (downward)
+        let params = SimulationParams::default_canalization()
+            .with_total_time(20.0)
+            .with_dt(0.01);
+        let mut graph = crate::preset_graphs::growing_root_2_node(params);
+        let feedback = crate::feedback::FeedbackFunction::Quadratic { k: 0.3 };
+        let config = GrowthConfig {
+            growth_interval: 1.0,
+            extension_length: 0.1,
+            graviceptive: crate::gravitropism::root_params::GRAVICEPTIVE,
+            proprioceptive: crate::gravitropism::root_params::PROPRIOCEPTIVE,
+            new_node_auxin_fraction: 0.1,
+            new_edge_strength: 0.1,
+            branch_interval: None,
+            branch_angle: 0.79,
+            elongation_zone_length_mm: crate::gravitropism::root_params::GROWTH_ZONE_MM,
+            gravity_vector: crate::gravitropism::DEFAULT_GRAVITY,
+            soil: crate::nutrients::SoilConcentration::default(),
+            fruit_interval: None,
+        };
+
+        let _ = run_simulation_with_growth(&mut graph, feedback, &config);
+
+        // Find the root apex (meristem) — it should be below the starting position
+        let apex = graph.graph.node_indices()
+            .find(|&i| graph.graph[i].tissue_type == TissueType::Meristem)
+            .unwrap();
+        let apex_z = graph.graph[apex].position[2];
+        assert!(apex_z < -1.0,
+            "Root should have grown significantly downward, got z={}", apex_z);
     }
 
     #[test]
@@ -535,8 +743,9 @@ mod tests {
             new_edge_strength: 0.1,
             branch_interval: Some(3),  // branch every 3rd growth event
             branch_angle: 0.79,
-            gravitropic_sensitivity_pin: 0.0,
-            gravitropic_sensitivity_growth: 0.0,
+            graviceptive: 0.0,
+            proprioceptive: 0.0,
+            elongation_zone_length_mm: 3.0,
             gravity_vector: crate::gravitropism::DEFAULT_GRAVITY,
             soil: crate::nutrients::SoilConcentration::default(),
             fruit_interval: None,

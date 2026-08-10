@@ -37,7 +37,7 @@ pub fn export_metrics_csv(
             .fold(0.0f64, |a, &b| a.max(b));
 
         let mut edge_strengths: Vec<f64> = state[n_nodes..n_nodes + n_edges].to_vec();
-        edge_strengths.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        edge_strengths.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
 
         let canalization_index = if edge_strengths.len() >= 2 {
             let max_t = edge_strengths[0];
