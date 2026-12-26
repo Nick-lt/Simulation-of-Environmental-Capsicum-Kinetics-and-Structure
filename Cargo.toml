@@ -2,6 +2,7 @@
 name = "capsicum-fspm"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.87"
 authors = ["Capsicum FSPM Team"]
 description = "Mechanistic Functional-Structural Plant Model for Capsicum (pepper) - auxin transport with canalization"
 license = "MIT"
@@ -18,7 +19,6 @@ plotters = "0.3"
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.5", features = ["cors", "fs"] }
-tower = "0.4"
 
 [[bin]]
 name = "capsicum-fspm"

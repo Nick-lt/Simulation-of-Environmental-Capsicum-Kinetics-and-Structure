@@ -20,7 +20,7 @@ pub fn linear_3_node(params: SimulationParams) -> PlantGraph {
         TissueNode::new("mid", TissueType::Internode, [0.0, 0.0, 0.0]).with_auxin(0.0),
     );
     let n2 = graph.add_node(
-        TissueNode::new("sink", TissueType::LeafPrimordium, [0.0, 0.0, -1.0])
+        TissueNode::new("sink", TissueType::Root, [0.0, 0.0, -1.0])
             .with_degradation(0.5),
     );
 
@@ -157,8 +157,30 @@ pub fn growing_root_2_node(params: SimulationParams) -> PlantGraph {
     graph
 }
 
-/// A minimal growing plant: base internode + apical meristem
-/// Used for testing the dynamic growth simulation (Faza 2).
+/// A seedling with a shoot tip and a root tip. The root is what lets soil nutrients
+/// into the plant; a graph without one gets none.
+pub fn seedling_4_node(params: SimulationParams) -> PlantGraph {
+    let mut graph = growing_apex_2_node(params);
+    let base = NodeIndex::new(0);
+    let collar = graph.add_node(
+        TissueNode::new("root_collar", TissueType::Root, [0.0, 0.0, -0.5]).with_degradation(0.2),
+    );
+    let tip = graph.add_node(
+        TissueNode::new("root_tip", TissueType::Meristem, [0.0, 0.0, -1.0])
+            .with_production(0.3)
+            .with_auxin(0.3),
+    );
+    for (from, to) in [(base, collar), (collar, tip)] {
+        graph.add_edge(from, to, TransportEdge::new(0.5));
+        graph.add_edge(to, from, TransportEdge::new(0.5).with_transporter(0.01));
+    }
+    // Seed reserves
+    graph.initialize_nutrients_balanced(3.0, 2.5, 3.0);
+    graph
+}
+
+/// A minimal growing shoot without a root: base internode + apical meristem
+/// Used for testing the dynamic growth simulation.
 pub fn growing_apex_2_node(params: SimulationParams) -> PlantGraph {
     let mut graph = PlantGraph::new(params);
 
@@ -227,17 +249,18 @@ pub fn generate_random_tree(
                 let x = radius * angle.cos();
                 let y = radius * angle.sin();
 
-                let (tissue_type, production, label) = if level == n_levels - 1 {
-                    (
-                        TissueType::LeafPrimordium,
-                        0.0,
-                        format!("leaf_L{}_{}", level, child_i),
-                    )
-                } else if level == 0 {
+                // Shoot tips sit at the top; everything between them and the root is stem
+                let (tissue_type, production, label) = if level == n_levels - 1 && child_i == 0 {
                     (
                         TissueType::Meristem,
                         1.0,
                         format!("meristem_L{}_{}", level, child_i),
+                    )
+                } else if level == n_levels - 1 {
+                    (
+                        TissueType::LeafPrimordium,
+                        0.0,
+                        format!("leaf_L{}_{}", level, child_i),
                     )
                 } else {
                     (
@@ -316,19 +339,19 @@ fn build_binary_level(
         let x = parent_pos[0] + angle * (current_level as f64 + 1.0);
         let y = parent_pos[1];
 
-        let (tissue_type, production, degradation, label) = if current_level == max_levels - 1 {
-            (
-                TissueType::LeafPrimordium,
-                0.0,
-                0.3,
-                format!("leaf_{}_{}", current_level, side),
-            )
-        } else if current_level == 0 {
+        let (tissue_type, production, degradation, label) = if current_level == max_levels - 1 && side == 0 {
             (
                 TissueType::Meristem,
                 2.0,
                 0.05,
                 format!("meristem_{}_{}", current_level, side),
+            )
+        } else if current_level == max_levels - 1 {
+            (
+                TissueType::LeafPrimordium,
+                0.0,
+                0.3,
+                format!("leaf_{}_{}", current_level, side),
             )
         } else {
             (
@@ -395,7 +418,7 @@ pub fn generate_grid_tissue(
                 TissueNode::new(
                     &format!("cell_{}_{}", x, y),
                     tissue_type,
-                    [x as f64, y as f64, 0.0],
+                    [x as f64, 0.0, y as f64], // rows are stacked along z, the vertical axis
                 )
                 .with_production(production)
                 .with_auxin(production)

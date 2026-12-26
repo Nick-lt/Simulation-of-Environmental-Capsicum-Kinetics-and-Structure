@@ -1,6 +1,7 @@
 use crate::feedback::FeedbackFunction;
 use crate::graph::PlantGraph;
 use petgraph::graph::EdgeIndex;
+use petgraph::visit::EdgeRef;
 
 /// =============================================================================
 /// SIMULATION STATE VECTOR
@@ -9,46 +10,42 @@ use petgraph::graph::EdgeIndex;
 /// [C_0, C_1, ..., C_{n-1}, T_0, T_1, ..., T_{m-1}]
 /// where C_i are node auxin concentrations and T_j are edge transporter strengths.
 
+#[derive(Clone)]
 pub struct StateVector {
     pub data: Vec<f64>,
     pub n_nodes: usize,
     pub n_edges: usize,
-    /// Mapping from edge index to position in state vector
-    pub edge_to_idx: Vec<usize>,
-    /// Mapping from state vector position to edge index
-    pub idx_to_edge: Vec<EdgeIndex>,
+    /// For every edge i→j the position of the active edge j→i, if there is one
+    reverse: Vec<Option<EdgeIndex>>,
 }
 
 impl StateVector {
     pub fn from_graph(graph: &PlantGraph) -> Self {
-        let n_nodes = graph.node_count();
-        let n_edges = graph.edge_count();
-        let total = n_nodes + n_edges;
-        let mut data = vec![0.0; total];
+        // Edges are never removed from a PlantGraph, so node and edge indices are
+        // contiguous and edge e always lives at position n_nodes + e.
+        let data = graph
+            .graph
+            .node_weights()
+            .map(|n| n.auxin)
+            .chain(graph.graph.edge_weights().map(|e| e.transporter_strength))
+            .collect();
+        let reverse = graph
+            .graph
+            .edge_indices()
+            .map(|e| {
+                let (src, tgt) = graph.graph.edge_endpoints(e).unwrap();
+                graph
+                    .graph
+                    .edges_connecting(tgt, src)
+                    .find(|r| r.weight().active)
+                    .map(|r| r.id())
+            })
+            .collect();
+        Self { data, n_nodes: graph.node_count(), n_edges: graph.edge_count(), reverse }
+    }
 
-        // Fill node concentrations
-        for (i, node) in graph.graph.node_weights().enumerate() {
-            data[i] = node.auxin;
-        }
-
-        // Fill edge transporters and build mapping
-        let mut edge_to_idx = vec![0; n_edges];
-        let mut idx_to_edge = vec![EdgeIndex::new(0); n_edges];
-
-        for (edge_idx, edge) in graph.graph.edge_indices().enumerate() {
-            let state_idx = n_nodes + edge_idx;
-            data[state_idx] = graph.graph[edge].transporter_strength;
-            edge_to_idx[edge.index()] = state_idx;
-            idx_to_edge[edge_idx] = edge;
-        }
-
-        Self {
-            data,
-            n_nodes,
-            n_edges,
-            edge_to_idx,
-            idx_to_edge,
-        }
+    fn with_data(&self, data: Vec<f64>) -> Self {
+        Self { data, n_nodes: self.n_nodes, n_edges: self.n_edges, reverse: self.reverse.clone() }
     }
 
     pub fn node_concentration(&self, node_idx: usize) -> f64 {
@@ -56,8 +53,7 @@ impl StateVector {
     }
 
     pub fn edge_transporter(&self, edge_idx: EdgeIndex) -> f64 {
-        let state_idx = self.edge_to_idx[edge_idx.index()];
-        self.data[state_idx]
+        self.data[self.n_nodes + edge_idx.index()]
     }
 
     pub fn get_node_slice(&self) -> &[f64] {
@@ -73,18 +69,36 @@ impl StateVector {
 /// AUXIN FLUX COMPUTATION
 /// =============================================================================
 
-/// Compute flux f_ij through an edge from node i to node j.
-/// f_ij = T_ij * (C_i - C_j) + D * (C_i - C_j)
-///      = (T_ij + D) * (C_i - C_j)
-pub fn compute_flux(
-    c_i: f64,
-    c_j: f64,
-    transporter_strength: f64,
-    diffusion_coefficient: f64,
-    _length: f64,
-) -> f64 {
-    let effective_conductivity = transporter_strength + diffusion_coefficient;
-    effective_conductivity * (c_i - c_j)
+/// Shortest link length used for diffusion, avoids a singular conductance.
+const MIN_LENGTH: f64 = 0.1;
+
+/// Net auxin flux from node i to node j (Mitchison 1981):
+///
+///   f_ij = T_ij·C_i − T_ji·C_j + (D/L)·(C_i − C_j)
+///
+/// T_ij stands for the PIN efflux carriers on the side of cell i that faces j. They
+/// pump auxin out of cell i at a rate that depends on C_i only, so unlike diffusion
+/// polar transport can run against a concentration gradient.
+pub fn compute_flux(c_i: f64, c_j: f64, t_ij: f64, t_ji: f64, diffusion_coefficient: f64, length: f64) -> f64 {
+    t_ij * c_i - t_ji * c_j + diffusion_coefficient / length.max(MIN_LENGTH) * (c_i - c_j)
+}
+
+/// How unevenly transporters are distributed among links: the Gini coefficient of
+/// the non-zero strengths. 0 = all links equal (no canalization), → 1 = transport
+/// concentrated in few links.
+///
+/// (The strongest-minus-second measure used earlier is ~0 for a perfect vein made of
+/// several equally strong segments, i.e. exactly when canalization has succeeded.)
+pub fn canalization_index(strengths: &[f64]) -> f64 {
+    let mut v: Vec<f64> = strengths.iter().copied().filter(|&t| t > 0.0).collect();
+    let sum: f64 = v.iter().sum();
+    if v.len() < 2 || sum < 1e-9 {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len() as f64;
+    let weighted: f64 = v.iter().enumerate().map(|(i, t)| (i as f64 + 1.0) * t).sum();
+    (2.0 * weighted / (n * sum) - (n + 1.0) / n).max(0.0)
 }
 
 /// =============================================================================
@@ -94,13 +108,14 @@ pub fn compute_flux(
 /// Compute the full derivative vector d/dt [C, T]
 /// 
 /// For each node i:
-///   dC_i/dt = Σ_j (f_{ji} - f_{ij}) + P_i - λ_i * C_i
-/// 
-/// For each edge (i→j):
-///   dT_ij/dt = α * g(f_ij) * m_ij - β * T_ij
+///   dC_i/dt = Σ_j f_ji + P_i − λ_i·C_i        (f = net flux, see `compute_flux`)
 ///
-/// where g is the nonlinear feedback function with activation threshold,
-/// and m_ij is an optional gravitropic modulation factor.
+/// For each edge (i→j):
+///   dT_ij/dt = α·g(f_ij)·m_ij·(1 − T_ij/T_max) − β·T_ij
+///
+/// where g is the nonlinear feedback function with activation threshold (only flux
+/// along the edge direction reinforces it) and m_ij is an optional gravitropic
+/// modulation factor.
 pub fn compute_derivatives(
     graph: &PlantGraph,
     state: &StateVector,
@@ -111,31 +126,33 @@ pub fn compute_derivatives(
     let n_edges = state.n_edges;
     let mut deriv = vec![0.0; n_nodes + n_edges];
 
-    // --- Compute edge fluxes and their contributions ---
     for edge_idx in graph.graph.edge_indices() {
-        let (src, tgt) = graph.graph.edge_endpoints(edge_idx).unwrap();
         let edge = &graph.graph[edge_idx];
+        if !edge.active {
+            continue;
+        }
+        let (src, tgt) = graph.graph.edge_endpoints(edge_idx).unwrap();
         let c_i = state.node_concentration(src.index());
         let c_j = state.node_concentration(tgt.index());
         let t_ij = state.edge_transporter(edge_idx);
+        let reverse = state.reverse[edge_idx.index()];
+        let t_ji = reverse.map_or(0.0, |r| state.edge_transporter(r));
 
-        let flux = compute_flux(c_i, c_j, t_ij, edge.diffusion_coefficient, edge.length);
+        let flux = compute_flux(c_i, c_j, t_ij, t_ji, edge.diffusion_coefficient, edge.length);
 
-        // Accumulate into node derivatives (influx - outflux)
-        // f_ij flows from i to j, so:
-        // - node i loses flux: -f_ij
-        // - node j gains flux: +f_ij
-        deriv[src.index()] -= flux;
-        deriv[tgt.index()] += flux;
+        // A link stored as a pair of opposite edges has one net flux: apply it once.
+        if reverse.is_none_or(|r| edge_idx < r) {
+            deriv[src.index()] -= flux;
+            deriv[tgt.index()] += flux;
+        }
 
-        // Edge derivative: dT_ij/dt = α * g(flux) * m_ij - β * T_ij
-        // Only reinforce edge if flux is positive (aligned with edge direction)
         let mut g_val = feedback.eval(flux.max(0.0));
         if let Some(factors) = gravitropic_factors {
             g_val *= factors[edge_idx.index()];
         }
-        let state_edge_idx = state.edge_to_idx[edge_idx.index()];
-        deriv[state_edge_idx] = graph.params.alpha * g_val - graph.params.beta * t_ij;
+        let saturation = (1.0 - t_ij / edge.max_capacity).max(0.0);
+        deriv[n_nodes + edge_idx.index()] =
+            graph.params.alpha * g_val * saturation - graph.params.beta * t_ij;
     }
 
     // --- Add production and degradation terms for nodes ---
@@ -162,64 +179,18 @@ pub fn rk4_step(
     dt: f64,
     gravitropic_factors: Option<&[f64]>,
 ) -> Vec<f64> {
-    let n = state.data.len();
-
-    // k1 = f(y)
+    let shifted = |k: &[f64], h: f64| {
+        state.with_data(state.data.iter().zip(k).map(|(s, k)| s + h * k).collect())
+    };
     let k1 = compute_derivatives(graph, state, feedback, gravitropic_factors);
+    let k2 = compute_derivatives(graph, &shifted(&k1, dt * 0.5), feedback, gravitropic_factors);
+    let k3 = compute_derivatives(graph, &shifted(&k2, dt * 0.5), feedback, gravitropic_factors);
+    let k4 = compute_derivatives(graph, &shifted(&k3, dt), feedback, gravitropic_factors);
 
-    // k2 = f(y + dt/2 * k1)
-    let y_k2: Vec<f64> = state
-        .data
-        .iter()
-        .zip(&k1)
-        .map(|(s, k)| s + dt * 0.5 * k)
+    // y_new = y + dt/6 * (k1 + 2*k2 + 2*k3 + k4)
+    let mut new_state: Vec<f64> = (0..state.data.len())
+        .map(|i| state.data[i] + dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]))
         .collect();
-    let state_k2 = StateVector {
-        data: y_k2,
-        n_nodes: state.n_nodes,
-        n_edges: state.n_edges,
-        edge_to_idx: state.edge_to_idx.clone(),
-        idx_to_edge: state.idx_to_edge.clone(),
-    };
-    let k2 = compute_derivatives(graph, &state_k2, feedback, gravitropic_factors);
-
-    // k3 = f(y + dt/2 * k2)
-    let y_k3: Vec<f64> = state
-        .data
-        .iter()
-        .zip(&k2)
-        .map(|(s, k)| s + dt * 0.5 * k)
-        .collect();
-    let state_k3 = StateVector {
-        data: y_k3,
-        n_nodes: state.n_nodes,
-        n_edges: state.n_edges,
-        edge_to_idx: state.edge_to_idx.clone(),
-        idx_to_edge: state.idx_to_edge.clone(),
-    };
-    let k3 = compute_derivatives(graph, &state_k3, feedback, gravitropic_factors);
-
-    // k4 = f(y + dt * k3)
-    let y_k4: Vec<f64> = state
-        .data
-        .iter()
-        .zip(&k3)
-        .map(|(s, k)| s + dt * k)
-        .collect();
-    let state_k4 = StateVector {
-        data: y_k4,
-        n_nodes: state.n_nodes,
-        n_edges: state.n_edges,
-        edge_to_idx: state.edge_to_idx.clone(),
-        idx_to_edge: state.idx_to_edge.clone(),
-    };
-    let k4 = compute_derivatives(graph, &state_k4, feedback, gravitropic_factors);
-
-    // Combine: y_new = y + dt/6 * (k1 + 2*k2 + 2*k3 + k4)
-    let mut new_state = vec![0.0; n];
-    for i in 0..n {
-        new_state[i] = state.data[i] + dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
-    }
 
     // Enforce non-negativity (concentrations and transporters can't go negative)
     for v in &mut new_state {
@@ -242,12 +213,33 @@ pub struct SimulationResult {
     pub step_n_nodes: Vec<usize>,
     /// Number of edges at each step
     pub step_n_edges: Vec<usize>,
-    /// Edge mapping (same for all steps since petgraph indices are stable)
-    pub edge_to_idx: Vec<usize>,
-    pub idx_to_edge: Vec<EdgeIndex>,
 }
 
 impl SimulationResult {
+    pub(crate) fn new() -> Self {
+        Self { times: vec![], states: vec![], step_n_nodes: vec![], step_n_edges: vec![] }
+    }
+
+    pub(crate) fn record(&mut self, time: f64, state: &StateVector) {
+        self.times.push(time);
+        self.states.push(state.data.clone());
+        self.step_n_nodes.push(state.n_nodes);
+        self.step_n_edges.push(state.n_edges);
+    }
+
+    /// Copy the last recorded state into the graph it was computed for.
+    pub fn write_final_state(&self, graph: &mut PlantGraph) {
+        let last = self.states.last().expect("a result always holds the initial state");
+        assert_eq!(last.len(), graph.node_count() + graph.edge_count(), "result belongs to another graph");
+        for (node, &c) in graph.graph.node_weights_mut().zip(last) {
+            node.auxin = c;
+        }
+        let n = graph.node_count();
+        for (edge, &t) in graph.graph.edge_weights_mut().zip(&last[n..]) {
+            edge.transporter_strength = t;
+        }
+    }
+
     /// Number of nodes at a specific time step
     pub fn n_nodes(&self, step: usize) -> usize {
         self.step_n_nodes[step]
@@ -275,8 +267,7 @@ impl SimulationResult {
 
     /// Get transporter strength of edge at time step t (by petgraph EdgeIndex)
     pub fn edge_transporter(&self, time_step: usize, edge_idx: EdgeIndex) -> f64 {
-        let state_idx = self.edge_to_idx[edge_idx.index()];
-        self.states[time_step][state_idx]
+        self.states[time_step][self.step_n_nodes[time_step] + edge_idx.index()]
     }
 
     /// Get node concentrations at time step t
@@ -289,71 +280,49 @@ impl SimulationResult {
         &self.states[time_step][self.step_n_nodes[time_step]..]
     }
 
-    /// Detect if canalization has occurred (discrete high-T edges)
+    /// Indices of the edges that form canals at `time_step`: those within
+    /// `threshold_ratio` of the strongest one. Empty when transporters are spread
+    /// evenly (strongest edge below 1.5 times the mean), i.e. nothing has canalized.
     pub fn check_canalization(&self, time_step: usize, threshold_ratio: f64) -> Vec<usize> {
-        let edge_data = self.edge_transporters(time_step);
-        if edge_data.is_empty() {
+        let edges = self.edge_transporters(time_step);
+        let live: Vec<f64> = edges.iter().copied().filter(|&t| t > 0.0).collect();
+        let max_t = live.iter().fold(0.0f64, |a, &b| a.max(b));
+        let mean = live.iter().sum::<f64>() / live.len().max(1) as f64;
+        // In a pair of opposite edges only one can win, so even a perfectly polar
+        // chain has max/mean ≈ 2; allow some slack below that.
+        if max_t < 1e-6 || max_t < 1.5 * mean {
             return vec![];
         }
-        let max_t = edge_data.iter().fold(0.0f64, |a, &b| a.max(b));
-        if max_t < 1e-6 {
-            return vec![];
-        }
-        let threshold = max_t * threshold_ratio;
-        edge_data
-            .iter()
-            .enumerate()
-            .filter(|(_, &v)| v >= threshold)
-            .map(|(i, _)| i)
-            .collect()
+        (0..edges.len()).filter(|&i| edges[i] >= max_t * threshold_ratio).collect()
     }
 }
 
+/// Number of integration steps; tolerant to rounding of total_time / dt.
+pub(crate) fn step_count(total_time: f64, dt: f64) -> usize {
+    (total_time / dt - 1e-9).ceil().max(0.0) as usize
+}
+
 /// Run full simulation with given parameters and feedback function.
+/// The initial and the final state are always recorded.
 pub fn run_simulation(
     graph: &PlantGraph,
     feedback: FeedbackFunction,
 ) -> SimulationResult {
     let params = graph.params;
-    let n_steps = (params.total_time / params.dt).ceil() as usize;
-    let n_nodes = graph.node_count();
-    let n_edges = graph.edge_count();
+    let n_steps = step_count(params.total_time, params.dt);
+    let every = params.export_interval.max(1);
 
     let mut state = StateVector::from_graph(graph);
-    let mut times = Vec::with_capacity(n_steps / params.export_interval.max(1) + 1);
-    let mut states = Vec::with_capacity(n_steps / params.export_interval.max(1) + 1);
-    let mut step_n_nodes = Vec::with_capacity(states.capacity());
-    let mut step_n_edges = Vec::with_capacity(states.capacity());
+    let mut result = SimulationResult::new();
+    result.record(0.0, &state);
 
-    // Store initial state
-    times.push(0.0);
-    states.push(state.data.clone());
-    step_n_nodes.push(n_nodes);
-    step_n_edges.push(n_edges);
-
-    for step in 0..n_steps {
-        let new_data = rk4_step(graph, &state, feedback, params.dt, None);
-        state.data = new_data;
-
-        let t = (step + 1) as f64 * params.dt;
-
-        // Export at intervals
-        if (step + 1) % params.export_interval == 0 {
-            times.push(t);
-            states.push(state.data.clone());
-            step_n_nodes.push(n_nodes);
-            step_n_edges.push(n_edges);
+    for step in 1..=n_steps {
+        state.data = rk4_step(graph, &state, feedback, params.dt, None);
+        if step % every == 0 || step == n_steps {
+            result.record(step as f64 * params.dt, &state);
         }
     }
-
-    SimulationResult {
-        times,
-        states,
-        step_n_nodes,
-        step_n_edges,
-        edge_to_idx: state.edge_to_idx,
-        idx_to_edge: state.idx_to_edge,
-    }
+    result
 }
 
 /// Write final state back to graph (for in-place usage)
@@ -362,25 +331,13 @@ pub fn write_state_to_graph(graph: &mut PlantGraph, state: &StateVector) {
         node.auxin = state.node_concentration(i);
     }
     for edge_idx in graph.graph.edge_indices() {
-        let state_idx = state.edge_to_idx[edge_idx.index()];
-        graph.graph[edge_idx].transporter_strength = state.data[state_idx];
+        graph.graph[edge_idx].transporter_strength = state.edge_transporter(edge_idx);
     }
 }
 
 /// Run simulation and update graph in-place (final state only)
 pub fn run_simulation_inplace(graph: &mut PlantGraph, feedback: FeedbackFunction) {
-    let params = graph.params;
-    let n_steps = (params.total_time / params.dt).ceil() as usize;
-
-    let mut state = StateVector::from_graph(graph);
-
-    for _step in 0..n_steps {
-        let new_data = rk4_step(graph, &state, feedback, params.dt, None);
-        state.data = new_data;
-    }
-
-    // Write final state back to graph
-    write_state_to_graph(graph, &state);
+    run_simulation(graph, feedback).write_final_state(graph);
 }
 
 // =============================================================================
@@ -416,12 +373,25 @@ mod tests {
 
     #[test]
     fn test_flux_computation() {
-        let flux = compute_flux(1.0, 0.0, 2.0, 0.5, 1.0);
-        // (2.0 + 0.5) * (1.0 - 0.0) = 2.5
-        assert!((flux - 2.5).abs() < 1e-10);
+        // polar 2.0·1.0 + diffusion 0.5/2·(1.0 − 0.0)
+        assert!((compute_flux(1.0, 0.0, 2.0, 0.0, 0.5, 2.0) - 2.25).abs() < 1e-10);
+        // opposite pumps of equal strength cancel at equal concentration
+        assert!(compute_flux(0.5, 0.5, 2.0, 2.0, 0.5, 1.0).abs() < 1e-10);
+        // polar transport runs against the gradient
+        assert!(compute_flux(0.5, 1.0, 2.0, 0.0, 0.1, 1.0) > 0.0);
+    }
 
-        let flux_eq = compute_flux(0.5, 0.5, 2.0, 0.5, 1.0);
-        assert!((flux_eq - 0.0).abs() < 1e-10);
+    #[test]
+    fn test_transport_conserves_auxin() {
+        // no production, no degradation: transport alone must keep the total
+        let mut graph = crate::preset_graphs::y_shaped_5_node(SimulationParams::default_canalization());
+        for n in graph.graph.node_weights_mut() {
+            n.production_rate = 0.0;
+            n.degradation_rate = 0.0;
+        }
+        let before = graph.total_auxin();
+        run_simulation_inplace(&mut graph, FeedbackFunction::default());
+        assert!((graph.total_auxin() - before).abs() < 1e-9);
     }
 
     #[test]

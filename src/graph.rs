@@ -2,15 +2,18 @@ use petgraph::graph::{DiGraph, EdgeIndex, NodeIndex};
 use serde::{Deserialize, Serialize};
 
 /// =============================================================================
-/// ELEMENTS MODULE (Placeholders for future nutrient dynamics)
+/// TISSUE NUTRIENT STATE
 /// =============================================================================
-/// Macro-elements: Nitrogen (N), Phosphorus (P), Potassium (K)
-/// Micro-elements: Iron (Fe), Manganese (Mn)
-/// These are stored per-node and will drive future feedback modulators.
+/// Macro-elements: nitrogen (N), phosphorus (P), potassium (K), calcium (Ca).
+/// Micro-elements: iron (Fe), manganese (Mn).
+///
+/// These are *relative* tissue levels of the structural (auxin) model, scaled so
+/// that 2.0 is sufficient and 0.5 is severely deficient for every element. The
+/// cultivation model in `crop` works in real units (mg, g/kg) instead.
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NutrientState {
-    /// Nitrogen concentration (mmol/L or similar unit)
+    /// Nitrogen level (relative)
     pub nitrogen: f64,
     /// Phosphorus concentration
     pub phosphorus: f64,
@@ -18,9 +21,9 @@ pub struct NutrientState {
     pub potassium: f64,
     /// Calcium concentration (xylem-transported, key for fruit disorders)
     pub calcium: f64,
-    /// Iron concentration (micromolar range)
+    /// Iron level (carried along, not used by the stress model)
     pub iron: f64,
-    /// Manganese concentration (micromolar range)
+    /// Manganese level (carried along, not used by the stress model)
     pub manganese: f64,
 }
 
@@ -58,14 +61,14 @@ pub enum TissueType {
     Meristem,
     /// Stem internode - transport tissue
     Internode,
-    /// Developing leaf - auxin sink
+    /// Leaf - auxin source while it develops, weak later
     LeafPrimordium,
-    /// Root tissue - future sink module
+    /// Root tissue - nutrient uptake, auxin sink
     Root,
     /// Vascular tissue - future specialized transport
     #[allow(dead_code)]
     Vascular,
-    /// Fruit — strong auxin/carbon sink, low transpiration (Ca deficiency risk)
+    /// Fruit — auxin source (seeds) and strong carbon sink; low transpiration (Ca deficiency risk)
     Fruit,
 }
 
@@ -118,11 +121,11 @@ pub struct TissueNode {
     pub tissue_type: TissueType,
     /// 3D spatial position [x, y, z] in mm (z = up/gravity axis)
     pub position: [f64; 3],
-    /// Macro and micro nutrient placeholders
+    /// Tissue nutrient levels
     pub nutrients: NutrientState,
-    /// Future: nutrient-dependent modulation factor (0-1 range placeholder)
+    /// Nutrient status: 1 = no stress, 0 = maximum stress
     pub nutrient_stress_factor: f64,
-    /// Organ age in simulation seconds (0 at creation)
+    /// Organ age in model time units (0 at creation)
     pub age: f64,
     /// Current phenological stage
     pub stage: OrganStage,
@@ -134,7 +137,8 @@ pub struct TissueNode {
     pub gravitropic_set_point: f64,
     /// Branch order: 0 = main stem, 1 = first-order branch, 2 = second-order, etc.
     pub branch_order: usize,
-    /// Remaining elongation zone time (seconds). When 0, node stops sensing gravity
+    /// > 0 while the node is in the elongation zone. Only growing tips are; segments
+    /// left behind them are mature and keep their curvature.
     pub elongation_zone_remaining: f64,
 }
 
@@ -238,8 +242,16 @@ pub struct TransportEdge {
     pub diffusion_coefficient: f64,
     /// Physical length between nodes (mm), affects flux scaling
     pub length: f64,
-    /// Future: nutrient-gated max transporter capacity
+    /// Maximum transporter strength; polarization saturates as T approaches it
     pub max_capacity: f64,
+    /// False once growth has replaced this link by a new segment. Such edges stay in
+    /// the graph (so that indices are stable) but carry nothing.
+    #[serde(default = "default_active")]
+    pub active: bool,
+}
+
+fn default_active() -> bool {
+    true
 }
 
 impl TransportEdge {
@@ -249,7 +261,15 @@ impl TransportEdge {
             diffusion_coefficient: 0.5,
             length,
             max_capacity: 10.0,
+            active: true,
         }
+    }
+
+    /// Permanently disconnect this edge.
+    pub fn deactivate(&mut self) {
+        self.active = false;
+        self.transporter_strength = 0.0;
+        self.diffusion_coefficient = 0.0;
     }
 
     pub fn with_transporter(mut self, strength: f64) -> Self {
@@ -280,9 +300,9 @@ pub struct SimulationParams {
     pub beta: f64,
     /// feedback_k: threshold in nonlinear feedback g(f)
     pub feedback_k: f64,
-    /// Time step Δt (s)
+    /// Time step Δt (model time units)
     pub dt: f64,
-    /// Total simulation time (s)
+    /// Total simulation time (model time units)
     pub total_time: f64,
     /// Export snapshot interval (number of steps)
     pub export_interval: usize,
@@ -399,7 +419,7 @@ impl PlantGraph {
             .fold(0.0, f64::max)
     }
 
-/// Get edges sorted by transporter strength descending
+    /// Get edges sorted by transporter strength descending
     pub fn sorted_edges_by_strength(&self) -> Vec<(EdgeIndex, f64, usize, usize)> {
         let mut edges: Vec<_> = self
             .graph
@@ -413,22 +433,31 @@ impl PlantGraph {
         edges
     }
 
-    /// Canalization index: (max_T - second_max_T) / max_T
-    /// Returns 1.0 for perfect canalization (single dominant edge), 0 for uniform
+    /// Neighbours joined to `node` by at least one active edge, without duplicates.
+    pub fn active_neighbors(&self, node: NodeIndex) -> Vec<NodeIndex> {
+        use petgraph::visit::EdgeRef;
+        use petgraph::Direction::{Incoming, Outgoing};
+        let mut out: Vec<NodeIndex> = self
+            .graph
+            .edges_directed(node, Outgoing)
+            .filter(|e| e.weight().active)
+            .map(|e| e.target())
+            .chain(
+                self.graph
+                    .edges_directed(node, Incoming)
+                    .filter(|e| e.weight().active)
+                    .map(|e| e.source()),
+            )
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Canalization index of the current transporter strengths,
+    /// see [`crate::simulation::canalization_index`].
     pub fn canalization_index(&self) -> f64 {
-        let edges = self.sorted_edges_by_strength();
-        if edges.len() < 2 {
-            return 0.0;
-        }
-        let max_t = edges[0].1;
-        let second_t = edges[1].1;
-        if max_t < 1e-9 {
-            return 0.0;
-        }
-        (max_t - second_t) / max_t
+        let strengths: Vec<f64> = self.graph.edge_weights().map(|e| e.transporter_strength).collect();
+        crate::simulation::canalization_index(&strengths)
     }
 }
-
-// =============================================================================
-// UNIT TESTS
-// =============================================================================

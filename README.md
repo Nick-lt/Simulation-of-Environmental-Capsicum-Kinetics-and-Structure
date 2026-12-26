@@ -1,72 +1,88 @@
-# Capsicum FSPM — Functional-Structural Plant Model in Rust
+# Capsicum FSPM
 
-A simulation engine for auxin transport canalization in growing pepper (*Capsicum*) plants, implemented in Rust. Models how the plant hormone auxin flows through a growing shoot architecture and self-organizes into discrete vascular strands via positive feedback (canalization hypothesis).
+Simulates one pepper (*Capsicum*) plant in Rust. Two models share one plant graph:
 
-## What This Demonstrates
+- **Crop diagnosis** (real units): enter your light, water, soil, fertilizer and climate, get the
+  limiting factors, the symptoms to expect, a comparison with what you see on your plant, and
+  what each change would do. The interface is in Polish. Equations, sources, assumptions and limits:
+  [docs/MODEL.md](docs/MODEL.md) (Polish).
+- **Auxin lab** (model units): how auxin flow organises itself into vascular strands by positive
+  feedback (canalization), in fixed or growing shoots and roots.
 
-| Skill | How |
-|-------|-----|
-| **Rust** | Zero-cost abstractions, ownership model, trait dispatch, generics |
-| **Graph algorithms** | Directed graph with `petgraph` — dynamic node/edge addition, topological iteration |
-| **Numerical computing** | Custom RK4 ODE integrator, coupled state vectors (node auxin + edge transporters) |
-| **CLI design** | `clap` with subcommands (`run`, `sweep`, `grow`), parameter presets |
-| **Serialization** | `serde`/`serde_json` for graph snapshot export, `csv` for time-series history |
-| **Visualization** | `plotters`-based standalone binary (`capsicum-visualize`) — metric charts + graph snapshots |
-| **Web API + UI** | `axum` HTTP server with REST endpoints, 3D graph viewer (three.js), live metrics charts (Chart.js) |
-| **Modular architecture** | 8 modules with clear separation of concerns; library + 4 binary targets |
-| **Testing** | 22 unit tests covering feedback functions, graph construction, simulation, growth, branching, and export |
-| **Scientific computing** | ODE modeling of biological transport networks with nonlinear feedback |
-| **Organ phenology** | Leaf primordium expansion, aging, senescence; fruit initiation from mature meristems |
-| **Multi-nutrient transport** | Passive N/P/K diffusion with root Michaelis-Menten uptake; directional Ca xylem transport driven by transpiration |
-| **Nutrient stress model** | Stress factors modulate growth/degradation rates; low soil Ca → fruit-specific stress (blossom-end-rot mechanism) |
-| **Web UI with 3D stress viz** | Three.js viewer colours nodes by tissue type × stress factor; controls for soil nutrients, fruit interval |
+## Quick start
 
-## Project Structure
+```bash
+cargo run --release --bin capsicum-serve
+```
+
+Open http://127.0.0.1:8080 (use `-- --port 9000` for another port). Everything is served locally;
+no internet connection is needed.
+
+### Diagnosis from the command line
+
+```bash
+cargo run --release --bin capsicum-fspm -- diagnose --template > uprawa.json
+```
+
+Edit the file (or use "Zapisz dane" in the web form, the format is the same), then:
+
+```bash
+cargo run --release --bin capsicum-fspm -- diagnose uprawa.json
+```
+
+Add `--json` for the full report with daily values. Missing fields take the template's values;
+misspelled ones are rejected.
+
+### Auxin model from the command line
+
+```bash
+cargo run --release --bin capsicum-fspm -- run y-shaped --output ./out
+```
+
+```bash
+cargo run --release --bin capsicum-fspm -- grow --total-time 30 --branch-interval 5 --output ./out_grow
+```
+
+```bash
+cargo run --release --bin capsicum-fspm -- sweep apical-bud --alpha-min 0.5 --alpha-max 5 --n-alpha 10
+```
+
+```bash
+cargo run --release --bin capsicum-visualize -- plot-metrics --input ./out/metrics.csv
+```
+
+## Project structure
 
 ```
 src/
-├── lib.rs              — Public API, module re-exports
-├── main.rs             — CLI entry point (capsicum-fspm binary)
-├── server.rs           — Axum HTTP server with REST API
-├── graph.rs            — PlantGraph, TissueNode, TransportEdge, SimulationParams
-├── simulation.rs       — State vector construction, RK4 integration, flux computation
-├── feedback.rs         — Nonlinear canalization feedback functions (Hill, sigmoid, piecewise)
-├── growth.rs           — Dynamic graph growth: apical elongation + lateral branching
-├── export.rs           — CSV/JSON export for metrics, history, topology, snapshots
-├── preset_graphs.rs    — Predefined graph topologies (linear, Y-shaped, binary tree, etc.)
-bin/
-├── serve.rs            — Web server binary (capsicum-serve)
-├── visualize.rs        — Standalone visualization binary (capsicum-visualize)
-└── generate.rs         — Graph generator binary (generate-graph)
-static/
-└── index.html          — Web UI with Chart.js metrics + three.js 3D viewer
+├── crop.rs           Daily light, water, nutrient, pH and growth balance (real units)
+├── diagnosis.rs      Issues, symptoms, comparison with the real plant, what-if plan
+├── crop_graph.rs     Simulated crop → plant graph with organ health
+├── graph.rs          PlantGraph, TissueNode, TransportEdge, SimulationParams
+├── simulation.rs     Auxin fluxes, RK4 integration, canalization index
+├── feedback.rs       Canalization feedback functions (quadratic, Hill, sigmoid, piecewise)
+├── growth.rs         Elongation, branching, phyllotaxis, fruits
+├── gravitropism.rs   Curvature control (graviception and proprioception)
+├── phenology.rs      Leaf and fruit stages
+├── nutrients.rs      Relative N/P/K/Ca transport in the auxin model
+├── stress.rs         Nutrient stress of organs in the auxin model
+├── preset_graphs.rs  Predefined topologies
+├── validation.rs     Parameter checks
+├── export.rs         CSV and JSON output
+├── server.rs         HTTP API
+└── bin/              serve, visualize, generate
+static/               Web interface (three.js r128 is bundled)
+tests/                cultivation (chemistry, diagnosis), regressions (auxin engine), Ca stress demo
 ```
 
-## Quick Start
+## HTTP API
 
-```bash
-# Build
-cargo build --release
-
-# Run a static simulation on a Y-shaped graph
-cargo run --bin capsicum-fspm -- run --preset y-shaped --output ./out
-
-# Run with dynamic growth (apical elongation + branching every 5 events)
-cargo run --bin capsicum-fspm -- grow \
-  --total-time 30.0 --growth-interval 1.5 --extension-length 1.2 \
-  --branch-interval 5 --branch-angle-deg 45 --output ./out_grow
-
-# Parameter sweep across alpha values
-cargo run --bin capsicum-fspm -- sweep --alpha-start 0.5 --alpha-end 5.0 --steps 10
-
-# Visualize results
-cargo run --bin capsicum-visualize -- plot-metrics --input ./out/metrics.csv
-cargo run --bin capsicum-visualize -- plot-graph --input ./out/final_graph.json
-
-# Launch web UI with 3D viewer and live charts
-cargo run --bin capsicum-serve
-# Open http://127.0.0.1:8080 in your browser
-```
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/catalog` | Default cultivation, fertilizer types, symptoms |
+| `POST /api/diagnose` | Cultivation JSON → report, daily values, plant snapshots |
+| `GET /api/presets` | Presets of the auxin lab |
+| `POST /api/simulate/run`, `/api/simulate/grow` | Auxin simulations |
 
 ## Growth Model
 
@@ -74,7 +90,7 @@ The simulation alternates between:
 1. **RK4 integration** of auxin transport dynamics (node concentrations, edge transporter strengths)
 2. **Growth events** — apical meristems create new internodes; lateral meristems branch at configurable angles
 
-Growth is fully dynamic: the graph (nodes and edges) expands at runtime without recompilation. Old edges are preserved but their transporter strength is zeroed out, maintaining stable indices for the state vector.
+Edges replaced during growth stay in the graph but are marked inactive and carry no flux, so indices remain stable.
 
 ## Output
 
@@ -84,21 +100,16 @@ Growth is fully dynamic: the graph (nodes and edges) expands at runtime without 
 - `nodes.csv` / `edges.csv` — final topology in readable format
 - `params.json` — simulation parameters for reproducibility
 
-## Status
+## Limits
 
-**Work in progress.** Core auxin transport and canalization work correctly. Growth dynamics (apical elongation, branching) are implemented. Planned next steps:
-
-- Gravitropism — asymmetric PIN polarization in response to gravity vector
-- Realistic 3D geometry with angles and internode lengths
-- Improved lateral branching with auxin-dependent outgrowth (apical dominance)
-- Performance optimization for larger simulations
-- Tissue-level Ca distribution and blossom-end rot validation
-- Realistic 3D fruit geometry in web viewer
+- The crop model has not been calibrated on a particular crop. Trust directions and comparisons
+  more than absolute grams. Diseases, pests and pollination are not simulated.
+- The auxin lab uses relative units; its soil levels are not mg/l.
+- Auxin results do not influence the diagnosis.
 
 ## Requirements
 
-- Rust 1.70+ (edition 2024)
-- Dependencies: petgraph, nalgebra, serde, csv, clap, plotters (see Cargo.toml)
+Rust 1.87 or newer. Run the tests with `cargo test`.
 
 ## License
 

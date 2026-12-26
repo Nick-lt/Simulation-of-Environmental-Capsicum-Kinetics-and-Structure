@@ -32,18 +32,19 @@ fn linear_stress(conc: f64, thresholds: &StressThresholds) -> f64 {
 
 /// Update nutrient_stress_factor for all nodes.
 ///
-/// For fruits: stress is triggered by low calcium (blossom-end rot mechanism).
-/// For other organs: stress is triggered by low nitrogen (proxy for general nutrition).
+/// Liebig's law of the minimum: the scarcest of N, P and K sets the stress level.
+/// Fruits additionally depend on calcium (blossom-end rot mechanism).
 pub fn update_stress_factors(
     graph: &mut PlantGraph,
     thresholds: &StressThresholds,
 ) {
     for node in graph.graph.node_weights_mut() {
-        let key_conc = match node.tissue_type {
-            TissueType::Fruit => node.nutrients.calcium,
-            _ => node.nutrients.nitrogen,
-        };
-        node.nutrient_stress_factor = linear_stress(key_conc, thresholds);
+        let n = &node.nutrients;
+        let mut limiting = n.nitrogen.min(n.phosphorus).min(n.potassium);
+        if node.tissue_type == TissueType::Fruit {
+            limiting = limiting.min(n.calcium);
+        }
+        node.nutrient_stress_factor = linear_stress(limiting, thresholds);
     }
 }
 
@@ -82,7 +83,7 @@ mod tests {
                     nitrogen: 5.0,
                     phosphorus: 5.0,
                     potassium: 5.0,
-                    calcium: 0.2, // low Ca doesn't matter for leaf
+                    calcium: 0.2, // leaves are not Ca-limited in this model
                     iron: 0.0,
                     manganese: 0.0,
                 }),

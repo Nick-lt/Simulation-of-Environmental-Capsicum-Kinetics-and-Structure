@@ -2,6 +2,7 @@ use capsicum_fspm::feedback::FeedbackFunction;
 use capsicum_fspm::graph::{PlantGraph, SimulationParams};
 use capsicum_fspm::preset_graphs;
 use capsicum_fspm::simulation::run_simulation;
+use capsicum_fspm::validation::{validate_feedback, validate_growth, validate_sim_params};
 use capsicum_fspm::growth::{GrowthConfig, run_simulation_with_growth};
 use capsicum_fspm::export::{
     export_full_history, export_final_state, export_graph_topology, export_params_json,
@@ -22,6 +23,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Diagnoza uprawy: warunki z pliku JSON → problemy, objawy, zalecenia
+    Diagnose {
+        /// Plik z opisem uprawy; wzór daje `--template`
+        #[arg(required_unless_present = "template")]
+        input: Option<PathBuf>,
+        /// Wypisz wzór pliku i zakończ
+        #[arg(long)]
+        template: bool,
+        /// Pełny raport jako JSON (z przebiegiem dzień po dniu)
+        #[arg(long)]
+        json: bool,
+    },
     /// Run simulation on a preset graph
     Run {
         /// Preset graph type
@@ -54,8 +67,8 @@ enum Commands {
         /// Output directory for CSV files
         #[arg(short, long, default_value = "./output")]
         output: PathBuf,
-        /// Export full history vs final state only
-        #[arg(long, default_value_t = true)]
+        /// Export the full history (true) or the final state only (false)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         full_history: bool,
         /// Hill coefficient (for hill feedback)
         #[arg(long, default_value_t = 2.0)]
@@ -156,6 +169,24 @@ enum Commands {
         /// Use root growth model (apical-sensing AC, gravitropism toward gravity)
         #[arg(long, default_value_t = false)]
         root: bool,
+        /// Growth events between fruit set at forks (0 = no fruit)
+        #[arg(long, default_value_t = 0)]
+        fruit_interval: usize,
+        /// Do not form a leaf at every new node
+        #[arg(long, default_value_t = false)]
+        no_leaves: bool,
+        /// Soil nitrogen level (relative; 5 = fertile)
+        #[arg(long, default_value_t = 5.0)]
+        soil_n: f64,
+        /// Soil phosphorus level (relative; 2 = fertile)
+        #[arg(long, default_value_t = 2.0)]
+        soil_p: f64,
+        /// Soil potassium level (relative; 3 = fertile)
+        #[arg(long, default_value_t = 3.0)]
+        soil_k: f64,
+        /// Soil calcium level (relative; 2 = fertile)
+        #[arg(long, default_value_t = 2.0)]
+        soil_ca: f64,
     },
 }
 
@@ -167,7 +198,7 @@ enum Preset {
     YShaped,
     /// Apical bud with 4 primordia
     ApicalBud,
-    /// 8-node binary tree
+    /// 3-level binary tree (15 nodes)
     BinaryTree,
     /// 5x5 grid tissue
     Grid,
@@ -210,10 +241,32 @@ fn build_feedback(ft: FeedbackType, k: f64, hill_n: f64, sigmoid_w: f64) -> Feed
     }
 }
 
+fn or_exit<T>(r: Result<T, String>) -> T {
+    r.unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(2);
+    })
+}
+
 fn main() {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Diagnose { input, template, json } => {
+            if template {
+                println!("{}", serde_json::to_string_pretty(&capsicum_fspm::crop::Cultivation::default()).unwrap());
+                return;
+            }
+            let path = input.expect("clap requires it without --template");
+            let text = or_exit(std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display())));
+            let cultivation = or_exit(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display())));
+            let report = or_exit(capsicum_fspm::diagnosis::diagnose(&cultivation));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print!("{}", capsicum_fspm::diagnosis::render_text(&report));
+            }
+        }
         Commands::Run {
             preset,
             feedback,
@@ -249,6 +302,7 @@ fn main() {
                 seed,
             };
 
+            or_exit(validate_sim_params(&params));
             let mut graph = build_preset(preset, params);
 
             // Apply stochastic initialization if seed provided
@@ -257,10 +311,13 @@ fn main() {
             }
 
             let feedback_fn = build_feedback(feedback, feedback_k, hill_n, sigmoid_w);
+            or_exit(validate_feedback(&feedback_fn));
 
             let start = Instant::now();
             let result = run_simulation(&graph, feedback_fn);
             let elapsed = start.elapsed();
+            // Everything exported below describes the end of the run
+            result.write_final_state(&mut graph);
 
             println!("Simulation completed in {:?}", elapsed);
             println!("  Time steps exported: {}", result.times.len());
@@ -357,6 +414,7 @@ fn main() {
                         .with_alpha(alpha)
                         .with_beta(beta)
                         .with_total_time(50.0);
+                    or_exit(validate_sim_params(&params));
 
                     let mut graph = build_preset(preset, params);
                     graph.perturb_auxin(0.05, 42);
@@ -401,7 +459,20 @@ fn main() {
             hill_n,
             sigmoid_w,
             root,
+            fruit_interval,
+            no_leaves,
+            soil_n,
+            soil_p,
+            soil_k,
+            soil_ca,
         } => {
+            // Literature-backed root parameters replace the shoot ones with --root
+            let (graviceptive, proprioceptive, elongation_zone_length_mm) = if root {
+                use capsicum_fspm::gravitropism::root_params::*;
+                (GRAVICEPTIVE, PROPRIOCEPTIVE, GROWTH_ZONE_MM)
+            } else {
+                (graviceptive, proprioceptive, elongation_zone_length_mm)
+            };
             println!("═══════════════════════════════════════════════════════════");
             println!("  Capsicum FSPM — Dynamic Growth Simulation");
             println!("═══════════════════════════════════════════════════════════");
@@ -421,7 +492,7 @@ fn main() {
             } else if graviceptive > 0.0 {
                 let b = graviceptive * elongation_zone_length_mm / proprioceptive;
                 let tc = 1.0 / proprioceptive;
-                println!("  Gravitropism: β={}, γ={}, B={:.2}, Tc={:.1}s", graviceptive, proprioceptive, b, tc);
+                println!("  Gravitropism: β={}, γ={}, B={:.2}, Tc={:.1}", graviceptive, proprioceptive, b, tc);
                 if proprioceptive <= 1.0 {
                     println!("  WARNING: γ ≤ 1 — unstable (ACĖ model requires γ > 1)");
                 }
@@ -442,17 +513,10 @@ fn main() {
                 seed,
             };
 
-            // Use literature-backed root parameters when --root is specified
-            let (mut graph, graviceptive, proprioceptive, elongation_zone_length_mm) = if root {
-                let graph = preset_graphs::growing_root_2_node(params);
-                (
-                    graph,
-                    capsicum_fspm::gravitropism::root_params::GRAVICEPTIVE,
-                    capsicum_fspm::gravitropism::root_params::PROPRIOCEPTIVE,
-                    capsicum_fspm::gravitropism::root_params::GROWTH_ZONE_MM,
-                )
+            let mut graph = if root {
+                preset_graphs::growing_root_2_node(params)
             } else {
-                (preset_graphs::growing_apex_2_node(params), graviceptive, proprioceptive, elongation_zone_length_mm)
+                preset_graphs::seedling_4_node(params)
             };
 
             if let Some(s) = seed {
@@ -460,6 +524,7 @@ fn main() {
             }
 
             let feedback_fn = build_feedback(feedback, feedback_k, hill_n, sigmoid_w);
+            or_exit(validate_feedback(&feedback_fn));
 
             let growth_config = GrowthConfig {
                 growth_interval,
@@ -472,9 +537,18 @@ fn main() {
                 proprioceptive,
                 elongation_zone_length_mm,
                 gravity_vector: capsicum_fspm::gravitropism::DEFAULT_GRAVITY,
-                soil: capsicum_fspm::nutrients::SoilConcentration::default(),
-                fruit_interval: None,
+                soil: capsicum_fspm::nutrients::SoilConcentration {
+                    nitrogen: soil_n,
+                    phosphorus: soil_p,
+                    potassium: soil_k,
+                    calcium: soil_ca,
+                },
+                gravitropic_pin: 0.0,
+                fruit_interval: if fruit_interval > 0 { Some(fruit_interval) } else { None },
+                leaves: !no_leaves,
             };
+            or_exit(validate_sim_params(&params));
+            or_exit(validate_growth(&params, &growth_config));
 
             let start = Instant::now();
             let result = run_simulation_with_growth(&mut graph, feedback_fn, &growth_config);
@@ -483,7 +557,7 @@ fn main() {
             println!("Simulation completed in {:?}", elapsed);
             println!("  Total time steps: {}", result.times.len());
             println!("  Final graph: {} nodes, {} edges", graph.node_count(), graph.edge_count());
-            println!("  Growth events: {}", graph.node_count() - 2); // 2 initial: base + apex
+            println!("  Growth events: {}", (total_time / growth_interval + 1e-9).floor());
 
             // Canalization check on final state
             let canalized = result.check_canalization(result.times.len() - 1, 0.8);

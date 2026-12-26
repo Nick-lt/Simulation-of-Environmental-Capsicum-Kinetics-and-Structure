@@ -39,7 +39,10 @@ pub fn quadratic_feedback(flux: f64, k: f64) -> f64 {
 }
 
 /// Sharp threshold feedback (sigmoid approximation)
-/// g(f) = 0.5 * (1 + tanh((|f| - k) / w))
+/// s(f) = 0.5 * (1 + tanh((|f| - k) / w)),  g(f) = (s(f) - s(0)) / (1 - s(0))
+///
+/// The rescaling guarantees g(0) = 0: without flux there is no polarization,
+/// also for a wide transition zone.
 /// Parameters:
 /// - flux: auxin flux
 /// - k: center of transition (threshold)
@@ -48,8 +51,9 @@ pub fn sigmoid_feedback(flux: f64, k: f64, w: f64) -> f64 {
     if w <= 0.0 {
         panic!("sigmoid_feedback: width w must be positive, got {}", w);
     }
-    let abs_f = flux.abs();
-    0.5 * (1.0 + ((abs_f - k) / w).tanh())
+    let s = |f: f64| 0.5 * (1.0 + ((f - k) / w).tanh());
+    let s0 = s(0.0);
+    (s(flux.abs()) - s0) / (1.0 - s0)
 }
 
 /// Piecewise linear feedback with dead zone
@@ -159,7 +163,7 @@ mod tests {
         // g(0) ≈ 0 (below threshold)
         assert!(sigmoid_feedback(0.0, k, w) < 0.01);
         // g(k) = 0.5
-        assert!((sigmoid_feedback(k, k, w) - 0.5).abs() < 1e-10);
+        assert!((sigmoid_feedback(k, k, w) - 0.5).abs() < 1e-6);
         // g(large) ≈ 1
         assert!(sigmoid_feedback(10.0, k, w) > 0.99);
     }

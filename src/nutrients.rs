@@ -1,6 +1,12 @@
-use crate::graph::{NutrientState, PlantGraph, TissueType};
+//! Nutrient supply of the structural (auxin) model.
+//!
+//! Everything here is in *relative* units (tissue level 2.0 = sufficient, soil level
+//! ~2-5 = fertile). For real units, water chemistry and fertilizers see `crop`.
 
-/// External soil nutrient concentrations (user/experiment parameter)
+use crate::graph::{NutrientState, OrganStage, PlantGraph, TissueType};
+use petgraph::graph::NodeIndex;
+
+/// Soil nutrient levels available to the root (relative units)
 #[derive(Debug, Clone, Copy)]
 pub struct SoilConcentration {
     pub nitrogen: f64,
@@ -20,7 +26,12 @@ impl Default for SoilConcentration {
     }
 }
 
-/// Michaelis-Menten uptake parameters for root absorption
+/// Michaelis-Menten uptake parameters for root absorption.
+///
+/// `vmax_n/p/k` are influx rates per organ. Uptake is balanced by efflux and
+/// growth dilution (`turnover`), so tissue settles at
+/// `vmax/turnover · S/(Km + S)`: it follows the soil level and saturates.
+/// `vmax_ca` is the largest Ca level the xylem sap can reach.
 #[derive(Debug, Clone, Copy)]
 pub struct UptakeParams {
     pub vmax_n: f64,
@@ -29,7 +40,7 @@ pub struct UptakeParams {
     pub km_p: f64,
     pub vmax_k: f64,
     pub km_k: f64,
-    /// Calcium xylem transport params
+    pub turnover: f64,
     pub vmax_ca: f64,
     pub km_ca: f64,
 }
@@ -37,13 +48,14 @@ pub struct UptakeParams {
 impl Default for UptakeParams {
     fn default() -> Self {
         Self {
-            vmax_n: 0.05,
+            vmax_n: 4.0,
             km_n: 1.0,
-            vmax_p: 0.03,
+            vmax_p: 3.0,
             km_p: 0.5,
-            vmax_k: 0.04,
+            vmax_k: 4.0,
             km_k: 0.8,
-            vmax_ca: 0.06,
+            turnover: 1.0,
+            vmax_ca: 4.0,
             km_ca: 2.0,
         }
     }
@@ -94,7 +106,12 @@ impl Default for ConsumptionRates {
                 iron: 0.0,
                 manganese: 0.0,
             },
-            root: NutrientState::zeros(),
+            root: NutrientState {
+                nitrogen: 0.005,
+                phosphorus: 0.002,
+                potassium: 0.003,
+                ..NutrientState::zeros()
+            },
         }
     }
 }
@@ -119,10 +136,33 @@ fn consumption_for(consumption: &ConsumptionRates, tissue: TissueType) -> Nutrie
     }
 }
 
-/// Run one explicit Euler step of passive diffusive N/P/K transport.
-///
-/// Unlike auxin, there is no PIN-mediate feedback or transporter dynamics.
-/// Nutients diffuse through existing edges and are consumed/uptaken locally.
+/// Organs connected to a root, in breadth-first order from it, with their parents.
+/// Direction in space plays no role: a hanging fruit is still downstream of its node.
+fn xylem_tree(graph: &PlantGraph) -> Option<(Vec<NodeIndex>, Vec<Option<NodeIndex>>)> {
+    let root = graph
+        .graph
+        .node_indices()
+        .find(|&i| graph.graph[i].tissue_type == TissueType::Root)?;
+    let mut parents = vec![None; graph.node_count()];
+    let mut order = vec![root];
+    parents[root.index()] = Some(root);
+    let mut next = 0;
+    while next < order.len() {
+        let current = order[next];
+        next += 1;
+        for j in graph.active_neighbors(current) {
+            if parents[j.index()].is_none() {
+                parents[j.index()] = Some(current);
+                order.push(j);
+            }
+        }
+    }
+    Some((order, parents))
+}
+
+/// Advance N/P/K by `dt`: root uptake delivered through the xylem to every organ
+/// connected to a root, redistribution between neighbours (phloem, treated as
+/// diffusion) and consumption. Without a root there is no uptake.
 pub fn advance_nutrient_transport(
     graph: &mut PlantGraph,
     dt: f64,
@@ -131,189 +171,149 @@ pub fn advance_nutrient_transport(
     consumption: &ConsumptionRates,
 ) {
     let n_nodes = graph.node_count();
-
-    // Extract current concentrations into flat arrays
-    let mut n_conc: Vec<f64> = (0..n_nodes)
-        .map(|i| graph.graph[petgraph::graph::NodeIndex::new(i)].nutrients.nitrogen)
-        .collect();
-    let mut p_conc: Vec<f64> = (0..n_nodes)
-        .map(|i| graph.graph[petgraph::graph::NodeIndex::new(i)].nutrients.phosphorus)
-        .collect();
-    let mut k_conc: Vec<f64> = (0..n_nodes)
-        .map(|i| graph.graph[petgraph::graph::NodeIndex::new(i)].nutrients.potassium)
-        .collect();
-
-    // Diffusive flux along all edges — compute all fluxes first, then apply
-    let mut flux_n: Vec<(usize, usize, f64)> = Vec::new();
-    let mut flux_p: Vec<(usize, usize, f64)> = Vec::new();
-    let mut flux_k: Vec<(usize, usize, f64)> = Vec::new();
-
-    for edge in graph.graph.edge_indices() {
-        let (src, tgt) = graph.graph.edge_endpoints(edge).unwrap();
-        let diffusion = graph.graph[edge].diffusion_coefficient;
-        let si = src.index();
-        let ti = tgt.index();
-
-        flux_n.push((si, ti, diffusion * (n_conc[si] - n_conc[ti]) * dt));
-        flux_p.push((si, ti, diffusion * (p_conc[si] - p_conc[ti]) * dt));
-        flux_k.push((si, ti, diffusion * (k_conc[si] - k_conc[ti]) * dt));
+    if n_nodes == 0 || dt <= 0.0 {
+        return;
     }
-
-    for (si, ti, f) in &flux_n {
-        n_conc[*si] -= f;
-        n_conc[*ti] += f;
-    }
-    for (si, ti, f) in &flux_p {
-        p_conc[*si] -= f;
-        p_conc[*ti] += f;
-    }
-    for (si, ti, f) in &flux_k {
-        k_conc[*si] -= f;
-        k_conc[*ti] += f;
-    }
-
-    // Root uptake (Michaelis-Menten) and tissue consumption
-    for i in 0..n_nodes {
-        let idx = petgraph::graph::NodeIndex::new(i);
-        let node = &mut graph.graph[idx];
-
-        // Uptake at roots from soil
-        if node.tissue_type == TissueType::Root {
-            n_conc[i] += dt * mm_uptake(uptake.vmax_n, uptake.km_n, soil.nitrogen);
-            p_conc[i] += dt * mm_uptake(uptake.vmax_p, uptake.km_p, soil.phosphorus);
-            k_conc[i] += dt * mm_uptake(uptake.vmax_k, uptake.km_k, soil.potassium);
+    let mut supplied = vec![false; n_nodes];
+    if let Some((order, _)) = xylem_tree(graph) {
+        for i in order {
+            supplied[i.index()] = true;
         }
+    }
 
-        // Consumption
-        let c = consumption_for(consumption, node.tissue_type);
-        n_conc[i] = (n_conc[i] - c.nitrogen * dt).max(0.0);
-        p_conc[i] = (p_conc[i] - c.phosphorus * dt).max(0.0);
-        k_conc[i] = (k_conc[i] - c.potassium * dt).max(0.0);
+    // Conductance of every link and the explicit-Euler stability limit it implies
+    let mut total_g = vec![0.0; n_nodes];
+    let links: Vec<(usize, usize, f64)> = graph
+        .graph
+        .edge_indices()
+        .filter(|&e| graph.graph[e].active)
+        .map(|e| {
+            let (a, b) = graph.graph.edge_endpoints(e).unwrap();
+            let edge = &graph.graph[e];
+            let g = edge.diffusion_coefficient / edge.length.max(0.1);
+            total_g[a.index()] += g;
+            total_g[b.index()] += g;
+            (a.index(), b.index(), g)
+        })
+        .collect();
+    let fastest = total_g.iter().fold(uptake.turnover, |m, &g| f64::max(m, g));
+    let n_sub = (fastest * dt / 0.25).ceil().max(1.0) as usize;
+    let h = dt / n_sub as f64;
 
-        // Write back
-        node.nutrients.nitrogen = n_conc[i];
-        node.nutrients.phosphorus = p_conc[i];
-        node.nutrients.potassium = k_conc[i];
+    let influx = [
+        mm_uptake(uptake.vmax_n, uptake.km_n, soil.nitrogen),
+        mm_uptake(uptake.vmax_p, uptake.km_p, soil.phosphorus),
+        mm_uptake(uptake.vmax_k, uptake.km_k, soil.potassium),
+    ];
+    let mut conc: Vec<[f64; 3]> = graph
+        .graph
+        .node_weights()
+        .map(|n| [n.nutrients.nitrogen, n.nutrients.phosphorus, n.nutrients.potassium])
+        .collect();
+    let used: Vec<[f64; 3]> = graph
+        .graph
+        .node_weights()
+        .map(|n| {
+            let c = consumption_for(consumption, n.tissue_type);
+            [c.nitrogen, c.phosphorus, c.potassium]
+        })
+        .collect();
+
+    for _ in 0..n_sub {
+        let mut delta = vec![[0.0; 3]; n_nodes];
+        for &(a, b, g) in &links {
+            for k in 0..3 {
+                let flow = g * (conc[a][k] - conc[b][k]);
+                delta[a][k] -= flow;
+                delta[b][k] += flow;
+            }
+        }
+        for i in 0..n_nodes {
+            for k in 0..3 {
+                if supplied[i] {
+                    delta[i][k] += influx[k] - uptake.turnover * conc[i][k];
+                }
+                conc[i][k] = (conc[i][k] + h * (delta[i][k] - used[i][k])).max(0.0);
+            }
+        }
+    }
+
+    for (node, c) in graph.graph.node_weights_mut().zip(&conc) {
+        node.nutrients.nitrogen = c[0];
+        node.nutrients.phosphorus = c[1];
+        node.nutrients.potassium = c[2];
     }
 }
 
 /// -------------------------------------------------------------------------
 /// CALCIUM XYLEM TRANSPORT (directional, transpiration-driven)
 /// -------------------------------------------------------------------------
-///
-/// Unlike N/P/K which diffuse bidirectionally, Ca is transported only upward
-/// through the xylem, driven by transpiration pull from leaves. Fruits with
-/// low transpiration (small leaf_area) receive less Ca — the mechanistic
-/// basis for blossom-end rot.
+
+/// Rate at which stem segments pass xylem sap on; fast compared to growth.
+const XYLEM_RATE: f64 = 10.0;
+/// Water import of a fruit (growth water plus little transpiration) relative to a
+/// unit of leaf area.
+const FRUIT_PULL: f64 = 0.3;
+/// Dilution of fruit Ca while the fruit is still expanding.
+const FRUIT_DILUTION: f64 = 0.15;
+
+/// Unlike N/P/K, Ca is practically immobile in the phloem. It enters with the
+/// transpiration stream and is split at every node in proportion to the water drawn
+/// by the organs above it. Fruits transpire little, so they receive little Ca: the
+/// mechanistic basis of blossom-end rot.
 pub fn advance_calcium_transport(
     graph: &mut PlantGraph,
     dt: f64,
-    soil_calcium: f64,         // μg / g DW equivalent
+    soil_calcium: f64,
     km_ca: f64,
     vmax_ca: f64,
-    transpiration_rate: f64,   // per-unit-area pull constant
+    transpiration_rate: f64, // per-unit-area pull constant
 ) {
-    let n_nodes = graph.node_count();
-    if n_nodes == 0 {
+    let Some((order, parents)) = xylem_tree(graph) else {
         return;
-    }
-
-    // Step 1 — find root (lowest z position)
-    let mut root_idx: Option<petgraph::graph::NodeIndex> = None;
-    let mut lowest_z = f64::MAX;
-    for i in graph.graph.node_indices() {
-        let z = graph.graph[i].position[2];
-        if z < lowest_z {
-            lowest_z = z;
-            root_idx = Some(i);
-        }
-    }
-    let root = match root_idx {
-        Some(r) => r,
-        None => return,
     };
 
-    // Step 2 — BFS from root, building parent relationships and node order
-    let mut parents: Vec<Option<usize>> = vec![None; n_nodes];
-    let mut order: Vec<usize> = Vec::with_capacity(n_nodes);
-    let mut queue: Vec<usize> = vec![root.index()];
-    parents[root.index()] = Some(root.index());
-
-    while let Some(current) = queue.pop() {
-        order.push(current);
-        // Find neighbors: nodes connected to `current` with higher z
-        for edge in graph.graph.edge_indices() {
-            let (src, tgt) = graph.graph.edge_endpoints(edge).unwrap();
-            let candidate = if src.index() == current { tgt } else if tgt.index() == current { src } else { continue };
-            let ci = candidate.index();
-            if parents[ci].is_some() {
-                continue; // already visited
-            }
-            // Only go upward (higher or equal z)
-            if graph.graph[candidate].position[2] >= graph.graph[petgraph::graph::NodeIndex::new(current)].position[2] {
-                parents[ci] = Some(current);
-                queue.push(ci);
-            }
-        }
-    }
-
-    // Step 3 — compute downstream transpiration pull for every node
-    let mut pull: Vec<f64> = vec![0.0; n_nodes];
-    for i in 0..n_nodes {
-        let node = &graph.graph[petgraph::graph::NodeIndex::new(i)];
-        if node.tissue_type == TissueType::LeafPrimordium {
-            pull[i] = node.leaf_area * transpiration_rate;
-        } else if node.tissue_type == TissueType::Fruit {
-            pull[i] = 0.02 * transpiration_rate; // fruits transpire very little
-        }
-    }
-
-    // Accumulate pull upward (from leaves toward root, reverse BFS order)
-    for &i in order.iter().rev() {
-        if let Some(p) = parents[i] {
-            if p != i {
-                pull[p] += pull[i];
-            }
-        }
-    }
-
-    // Step 4 — root uptake
-    let ri = root.index();
-    let mut ca_conc: Vec<f64> = (0..n_nodes)
-        .map(|i| graph.graph[petgraph::graph::NodeIndex::new(i)].nutrients.calcium)
+    // Water drawn through every node: its own plus everything downstream of it
+    let mut pull: Vec<f64> = graph
+        .graph
+        .node_weights()
+        .map(|n| match n.tissue_type {
+            TissueType::LeafPrimordium => n.leaf_area * transpiration_rate,
+            TissueType::Fruit => FRUIT_PULL * transpiration_rate,
+            _ => 0.0,
+        })
         .collect();
-    ca_conc[ri] += dt * mm_uptake(vmax_ca, km_ca, soil_calcium);
+    for &i in order.iter().skip(1).rev() {
+        pull[parents[i.index()].unwrap().index()] += pull[i.index()];
+    }
 
-    // Step 5 — transport Ca downstream (root→branches) in BFS order
+    let mut ca: Vec<f64> = graph.graph.node_weights().map(|n| n.nutrients.calcium).collect();
+    let root = order[0].index();
+    ca[root] += dt * pull[root] * mm_uptake(vmax_ca, km_ca, soil_calcium);
+
+    // Pass sap on, parents before children
+    let mut children: Vec<Vec<usize>> = vec![vec![]; graph.node_count()];
+    for &i in order.iter().skip(1) {
+        children[parents[i.index()].unwrap().index()].push(i.index());
+    }
+    let passed = 1.0 - (-XYLEM_RATE * dt).exp();
     for &i in &order {
-        let parent_pull = pull[i].max(0.001);
-        let parent_ca = ca_conc[i];
-
-        // First pass: compute all child flows (avoid order-dependent error)
-        let mut flows: Vec<(usize, f64)> = Vec::new();
-        for edge in graph.graph.edge_indices() {
-            let (src, tgt) = graph.graph.edge_endpoints(edge).unwrap();
-            let child = if src.index() == i { tgt } else { continue };
-            let ci = child.index();
-            if parents[ci] != Some(i) {
-                continue;
-            }
-            let child_pull = pull[ci];
-            let fraction = (child_pull / parent_pull).min(1.0);
-            let ca_flow = fraction * parent_ca * dt;
-            flows.push((ci, ca_flow));
+        let i = i.index();
+        let downstream: f64 = children[i].iter().map(|&c| pull[c]).sum();
+        if downstream <= 0.0 {
+            continue;
         }
-
-        // Second pass: apply flows
-        for (ci, ca_flow) in flows {
-            ca_conc[i] = (ca_conc[i] - ca_flow).max(0.0);
-            ca_conc[ci] += ca_flow;
+        let out = ca[i] * passed;
+        ca[i] -= out;
+        for &c in &children[i] {
+            ca[c] += out * pull[c] / downstream;
         }
     }
 
-    // Write back
-    for i in 0..n_nodes {
-        graph.graph[petgraph::graph::NodeIndex::new(i)].nutrients.calcium = ca_conc[i].max(0.0);
+    for (node, c) in graph.graph.node_weights_mut().zip(ca) {
+        let growing = matches!(node.stage, OrganStage::Primordium | OrganStage::Expanding);
+        let dilution = if node.tissue_type == TissueType::Fruit && growing { (-FRUIT_DILUTION * dt).exp() } else { 1.0 };
+        node.nutrients.calcium = c * dilution;
     }
 }
 
@@ -334,6 +334,21 @@ mod tests {
         graph.add_edge(stem, leaf, TransportEdge::new(1.0).with_diffusion(0.01));
 
         graph
+    }
+
+    #[test]
+    fn test_tissue_follows_soil_level() {
+        let leaf_n = |soil_n: f64| {
+            let mut graph = make_root_to_leaf();
+            let soil = SoilConcentration { nitrogen: soil_n, ..SoilConcentration::default() };
+            for _ in 0..100 {
+                advance_nutrient_transport(&mut graph, 0.5, &soil, &UptakeParams::default(), &ConsumptionRates::default());
+            }
+            graph.graph.node_weights().find(|n| n.tissue_type == TissueType::LeafPrimordium).unwrap().nutrients.nitrogen
+        };
+        assert!(leaf_n(0.1) < 0.5, "poor soil must cause deficiency");
+        assert!(leaf_n(5.0) > 2.0, "fertile soil must be sufficient");
+        assert!(leaf_n(500.0) < 5.0, "uptake must saturate");
     }
 
     #[test]
@@ -410,7 +425,7 @@ mod tests {
         let fruit_ca = graph.graph[fruit].nutrients.calcium;
 
         // Leaf with high transpiration (leaf_area=1) should get more Ca
-        // than fruit with near-zero pull (0.02 * transpiration_rate)
+        // than fruit, which draws little water
         assert!(
             leaf_ca > fruit_ca,
             "Leaf should receive more Ca than fruit: leaf={leaf_ca:.3}, fruit={fruit_ca:.3}"
