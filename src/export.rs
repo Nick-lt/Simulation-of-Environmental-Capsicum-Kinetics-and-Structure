@@ -10,7 +10,7 @@ use std::path::Path;
 /// =============================================================================
 
 /// Export lightweight metrics per time step for quick plotting
-/// CSV columns: step, canalization_index, total_auxin, max_transporter_strength
+/// CSV columns: step, canalization_index, total_auxin, max_transporter_strength, time
 pub fn export_metrics_csv(
     result: &SimulationResult,
     path: &Path,
@@ -23,9 +23,10 @@ pub fn export_metrics_csv(
         "canalization_index",
         "total_auxin",
         "max_transporter_strength",
+        "time",
     ])?;
 
-    for (step_idx, _time) in result.times.iter().enumerate() {
+    for (step_idx, time) in result.times.iter().enumerate() {
         let state = &result.states[step_idx];
         let n_nodes = result.n_nodes(step_idx);
         let n_edges = result.n_edges(step_idx);
@@ -36,26 +37,14 @@ pub fn export_metrics_csv(
             .iter()
             .fold(0.0f64, |a, &b| a.max(b));
 
-        let mut edge_strengths: Vec<f64> = state[n_nodes..n_nodes + n_edges].to_vec();
-        edge_strengths.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-
-        let canalization_index = if edge_strengths.len() >= 2 {
-            let max_t = edge_strengths[0];
-            let second_t = edge_strengths[1];
-            if max_t < 1e-9 {
-                0.0
-            } else {
-                (max_t - second_t) / max_t
-            }
-        } else {
-            0.0
-        };
+        let canalization_index = crate::simulation::canalization_index(&state[n_nodes..]);
 
         wtr.write_record(&[
             step_idx.to_string(),
             format!("{:.6}", canalization_index),
             format!("{:.6}", total_auxin),
             format!("{:.6}", max_transporter_strength),
+            format!("{:.6}", time),
         ])?;
     }
 
@@ -112,7 +101,7 @@ pub fn export_full_history(
         // Edge transporter strengths — only edges that existed at this step
         let edge_slice = result.edge_transporters(step);
         for edge_rel_idx in 0..n_edges_step {
-            let edge_idx = result.idx_to_edge[edge_rel_idx];
+            let edge_idx = petgraph::graph::EdgeIndex::new(edge_rel_idx);
             let (src, tgt) = graph.graph.edge_endpoints(edge_idx).unwrap();
             let src_label = &graph.graph[src].label;
             let tgt_label = &graph.graph[tgt].label;
@@ -163,7 +152,7 @@ pub fn export_final_state(
     // Edge transporters
     let edge_slice = result.edge_transporters(last_step);
     for edge_rel_idx in 0..result.n_edges(last_step) {
-        let edge_idx = result.idx_to_edge[edge_rel_idx];
+        let edge_idx = petgraph::graph::EdgeIndex::new(edge_rel_idx);
         let (src, tgt) = graph.graph.edge_endpoints(edge_idx).unwrap();
         let edge_id = format!("{}->{}", graph.graph[src].label, graph.graph[tgt].label);
         wtr.write_record(&[

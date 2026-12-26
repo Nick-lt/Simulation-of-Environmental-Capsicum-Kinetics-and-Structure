@@ -1,6 +1,6 @@
 use crate::graph::{OrganStage, PlantGraph, TissueType};
 
-/// Time thresholds (simulation seconds) for organ stage transitions
+/// Time thresholds (model time units) for organ stage transitions
 #[derive(Debug, Clone, Copy)]
 pub struct PhenologyThresholds {
     pub primordium_to_expanding: f64,
@@ -59,8 +59,15 @@ pub fn advance_phenology(
         node.age += dt;
 
         match node.tissue_type {
-            TissueType::LeafPrimordium | TissueType::Fruit => {
+            TissueType::LeafPrimordium => {
                 node.stage = stage_from_age(node.age, thresholds);
+            }
+            // A fruit ripens, it does not run through leaf senescence.
+            TissueType::Fruit => {
+                node.stage = match stage_from_age(node.age, thresholds) {
+                    OrganStage::Senescing | OrganStage::Senescent => OrganStage::Mature,
+                    s => s,
+                };
             }
             TissueType::Meristem => {
                 node.stage = OrganStage::Mature;
@@ -76,32 +83,18 @@ pub fn advance_phenology(
     }
 }
 
-/// Check if a fruit organ should appear at a branching internode.
-/// Returns true if the internode has adjacent meristems (lateral buds)
-/// and enough auxin has been flowing.
+/// Check if a fruit can be set at an internode: pepper flowers form in the forks of
+/// the stem, one per fork (assumed here for *C. annuum*), and the node must be
+/// supplied with auxin.
 pub fn can_initiate_fruit(graph: &PlantGraph, internode: petgraph::graph::NodeIndex) -> bool {
     let node = &graph.graph[internode];
-
-    if node.tissue_type != TissueType::Internode {
+    if node.tissue_type != TissueType::Internode || node.auxin <= 0.01 {
         return false;
     }
-    if node.stage != OrganStage::Mature {
-        return false;
-    }
-
-    let has_lateral_meristem = graph
-        .graph
-        .edge_indices()
-        .filter(|&e| {
-            let (src, _) = graph.graph.edge_endpoints(e).unwrap();
-            src == internode
-        })
-        .any(|e| {
-            let (_, tgt) = graph.graph.edge_endpoints(e).unwrap();
-            graph.graph[tgt].tissue_type == TissueType::Meristem
-        });
-
-    has_lateral_meristem && node.auxin > 0.01
+    let neighbors = graph.active_neighbors(internode);
+    let is_fork = neighbors.iter().any(|&j| graph.graph[j].branch_order > node.branch_order);
+    let has_fruit = neighbors.iter().any(|&j| graph.graph[j].tissue_type == TissueType::Fruit);
+    is_fork && !has_fruit
 }
 
 /// Initiate a Fruit organ at an internode position
@@ -115,7 +108,7 @@ pub fn initiate_fruit(
         crate::graph::TissueNode::new(
             &format!("fruit_{}", graph.node_count()),
             TissueType::Fruit,
-            [pos[0] + 0.15, pos[1], pos[2] - 0.1],
+            [pos[0] + 0.15, pos[1], pos[2] - 0.1], // pendulous, below its node
         )
         .with_auxin(auxin_initial * 0.3)
         .with_degradation(0.25),

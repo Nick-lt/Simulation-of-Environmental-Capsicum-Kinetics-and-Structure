@@ -12,8 +12,8 @@ use crate::feedback::FeedbackFunction;
 use crate::graph::{PlantGraph, SimulationParams};
 use crate::growth::{GrowthConfig, run_simulation_with_growth};
 use crate::preset_graphs;
-use crate::simulation::{run_simulation, write_state_to_graph, StateVector};
-use crate::validation::validate_sim_params;
+use crate::simulation::run_simulation;
+use crate::validation::{validate_feedback, validate_growth, validate_sim_params};
 
 /// Server configuration
 #[derive(Debug, Clone)]
@@ -44,24 +44,28 @@ pub struct FeedbackParams {
 }
 
 fn build_feedback(p: &FeedbackParams) -> Result<FeedbackFunction, String> {
-    match p.feedback_type.as_str() {
-        "quadratic" => Ok(FeedbackFunction::Quadratic { k: p.feedback_k }),
-        "hill" => Ok(FeedbackFunction::Hill {
+    let feedback = match p.feedback_type.as_str() {
+        "quadratic" => FeedbackFunction::Quadratic { k: p.feedback_k },
+        "hill" => FeedbackFunction::Hill {
             k: p.feedback_k,
             n: p.hill_n.unwrap_or(2.0),
-        }),
-        "sigmoid" => Ok(FeedbackFunction::Sigmoid {
+        },
+        "sigmoid" => FeedbackFunction::Sigmoid {
             k: p.feedback_k,
             w: p.sigmoid_w.unwrap_or(0.1),
-        }),
-        "piecewise" => Ok(FeedbackFunction::PiecewiseLinear {
+        },
+        "piecewise" => FeedbackFunction::PiecewiseLinear {
             k_low: p.feedback_k * 0.5,
             k_high: p.feedback_k * 1.5,
-        }),
-        other => Err(format!(
-            "Unknown feedback type: {other}. Use: quadratic, hill, sigmoid, piecewise"
-        )),
-    }
+        },
+        other => {
+            return Err(format!(
+                "Unknown feedback type: {other}. Use: quadratic, hill, sigmoid, piecewise"
+            ))
+        }
+    };
+    validate_feedback(&feedback)?;
+    Ok(feedback)
 }
 
 // ── Request types ──────────────────────────────────────────────────────────
@@ -97,6 +101,7 @@ pub struct GrowRequest {
     pub branch_angle_deg: Option<f64>,
     pub graviceptive: Option<f64>,
     pub proprioceptive: Option<f64>,
+    pub gravitropic_pin: Option<f64>,
     pub elongation_zone_length_mm: Option<f64>,
     pub soil_n: Option<f64>,
     pub soil_p: Option<f64>,
@@ -208,23 +213,10 @@ fn compute_metrics(result: &crate::simulation::SimulationResult) -> Vec<MetricsP
     let mut metrics = Vec::with_capacity(result.times.len());
     for (step, &t) in result.times.iter().enumerate() {
         let n_nodes = result.n_nodes(step);
-        let conc_slice = &result.states[step][0..n_nodes];
+        let total_auxin: f64 = result.states[step][..n_nodes].iter().sum();
         let edge_slice = &result.states[step][n_nodes..];
-        let total_auxin: f64 = conc_slice.iter().sum();
         let max_t = edge_slice.iter().fold(0.0f64, |a, &b| a.max(b));
-        let ci = if edge_slice.len() < 2 {
-            0.0
-        } else {
-            let mut sorted = edge_slice.to_vec();
-            sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-            let mx = sorted[0];
-            let second = sorted[1];
-            if mx < 1e-9 {
-                0.0
-            } else {
-                (mx - second) / mx
-            }
-        };
+        let ci = crate::simulation::canalization_index(edge_slice);
         metrics.push(MetricsPoint {
             step,
             time: t,
@@ -258,6 +250,7 @@ fn extract_graph_3d(graph: &PlantGraph) -> Graph3D {
     let edges: Vec<EdgeData> = graph
         .graph
         .edge_indices()
+        .filter(|&e| graph.graph[e].active)
         .map(|e| {
             let (s, t) = graph.graph.edge_endpoints(e).unwrap();
             let edge = &graph.graph[e];
@@ -271,21 +264,6 @@ fn extract_graph_3d(graph: &PlantGraph) -> Graph3D {
         .collect();
 
     Graph3D { nodes, edges }
-}
-
-fn write_final_state_to_graph(
-    graph: &mut PlantGraph,
-    result: &crate::simulation::SimulationResult,
-) {
-    let last = result.times.len() - 1;
-    let final_state = StateVector {
-        data: result.states[last].clone(),
-        n_nodes: result.final_n_nodes(),
-        n_edges: result.final_n_edges(),
-        edge_to_idx: result.edge_to_idx.clone(),
-        idx_to_edge: result.idx_to_edge.clone(),
-    };
-    write_state_to_graph(graph, &final_state);
 }
 
 // ── Handlers ───────────────────────────────────────────────────────────────
@@ -318,7 +296,7 @@ async fn handle_simulate(
         Err(e) => return bad_request(format!("Simulation task panicked: {e}")),
     };
 
-    write_final_state_to_graph(&mut graph, &result);
+    result.write_final_state(&mut graph);
 
     let metrics = compute_metrics(&result);
     let graph_3d = extract_graph_3d(&graph);
@@ -328,9 +306,9 @@ async fn handle_simulate(
         StatusCode::OK,
         Json(SimulateResponse {
             metrics,
-            graph: graph_3d,
             final_n_nodes: graph.node_count(),
-            final_n_edges: graph.edge_count(),
+            final_n_edges: graph_3d.edges.len(),
+            graph: graph_3d,
             canalized,
         }),
     )
@@ -360,6 +338,8 @@ async fn handle_grow(
         proprioceptive: req.proprioceptive.unwrap_or(3.0).max(1.01),
         elongation_zone_length_mm: req.elongation_zone_length_mm.unwrap_or(3.0),
         gravity_vector: crate::gravitropism::DEFAULT_GRAVITY,
+        gravitropic_pin: req.gravitropic_pin.unwrap_or(0.0),
+        leaves: true,
         soil: crate::nutrients::SoilConcentration {
             nitrogen: req.soil_n.unwrap_or(5.0),
             phosphorus: req.soil_p.unwrap_or(2.0),
@@ -369,13 +349,17 @@ async fn handle_grow(
         fruit_interval: req.fruit_interval.filter(|&i| i > 0),
     };
 
-    let mut graph = preset_graphs::growing_apex_2_node(params);
+    if let Err(e) = validate_growth(&params, &growth_config) {
+        return bad_request(e);
+    }
+
+    let mut graph = preset_graphs::seedling_4_node(params);
     if let Some(s) = req.seed {
         graph.perturb_auxin(0.05, s);
     }
 
     // A1: run CPU-bound growth simulation on blocking thread
-    let (result, updated_graph) = match tokio::task::spawn_blocking(move || {
+    let (result, graph) = match tokio::task::spawn_blocking(move || {
         let result = run_simulation_with_growth(&mut graph, feedback, &growth_config);
         (result, graph)
     })
@@ -384,9 +368,6 @@ async fn handle_grow(
         Ok(r) => r,
         Err(e) => return bad_request(format!("Growth simulation task panicked: {e}")),
     };
-    graph = updated_graph;
-
-    write_final_state_to_graph(&mut graph, &result);
 
     let metrics = compute_metrics(&result);
     let graph_3d = extract_graph_3d(&graph);
@@ -396,13 +377,140 @@ async fn handle_grow(
         StatusCode::OK,
         Json(SimulateResponse {
             metrics,
-            graph: graph_3d,
             final_n_nodes: graph.node_count(),
-            final_n_edges: graph.edge_count(),
+            final_n_edges: graph_3d.edges.len(),
+            graph: graph_3d,
             canalized,
         }),
     )
         .into_response()
+}
+
+/// Snapshots of the simulated plant shown on the day slider
+const SNAPSHOTS: u32 = 10;
+
+#[derive(Debug, Serialize)]
+pub struct Snapshot {
+    pub day: u32,
+    pub graph: Graph3D,
+    pub organs: Vec<crate::crop_graph::OrganView>,
+    pub roots: crate::roots::RootView,
+    pub root_damage: Vec<crate::crop_graph::Damage>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiagnoseResponse {
+    #[serde(flatten)]
+    pub report: crate::diagnosis::Report,
+    pub snapshots: Vec<Snapshot>,
+}
+
+fn run_diagnosis(c: crate::crop::Cultivation) -> Result<DiagnoseResponse, String> {
+    let mut wanted: Vec<u32> = (1..=SNAPSHOTS).map(|i| i * c.days / SNAPSHOTS).filter(|&d| d > 0).collect();
+    wanted.dedup();
+    let crate::diagnosis::Examination { report, canopy, leaves, roots } = crate::diagnosis::examine(&c, &wanted)?;
+    let snapshots = wanted
+        .iter()
+        .zip(&leaves)
+        .zip(roots)
+        .map(|((&day, leaves), roots)| {
+            let today = &report.result.days[day as usize - 1];
+            let (graph, organs) = crate::crop_graph::build(&c, today, &canopy, leaves, report.result.ber_share);
+            let root_damage = crate::crop_graph::root_damage(&today.roots, c.medium.in_ground);
+            Snapshot { day, graph: extract_graph_3d(&graph), organs, roots, root_damage }
+        })
+        .collect();
+    Ok(DiagnoseResponse { report, snapshots })
+}
+
+#[derive(Debug, Deserialize)]
+struct LeafRequest {
+    cultivation: crate::crop::Cultivation,
+    day: u32,
+    /// `OrganView::leaf`
+    leaf: usize,
+}
+
+/// One quantity in every node of a blade
+#[derive(Debug, Serialize)]
+struct LeafMap {
+    label: &'static str,
+    unit: &'static str,
+    /// Content below which growth suffers
+    critical: Option<f64>,
+    values: Vec<f64>,
+}
+
+fn run_leaf(q: LeafRequest) -> Result<Vec<LeafMap>, String> {
+    use crate::crop::{CRITICAL, FE};
+    q.cultivation.validate()?;
+    let r = crate::crop::simulate(&q.cultivation);
+    let canopy = crate::canopy::Canopy::new(&q.cultivation, &r.days);
+    if q.leaf >= canopy.leaves.len() || q.day > q.cultivation.days {
+        return Err("Nie ma takiego liścia.".to_string());
+    }
+    let leaf = canopy.leaf(q.leaf, &[q.day]).remove(0).ok_or("Tego dnia liścia jeszcze nie było.")?;
+    let today = canopy.leaves[q.leaf].on(q.day);
+    let round = |x: f64| (x * 1000.0).round() / 1000.0;
+    let map = |label, unit, critical, values: Vec<f64>| LeafMap { label, unit, critical, values: values.into_iter().map(round).collect() };
+    let names = ["Azot (N)", "Fosfor (P)", "Potas (K)", "Wapń (Ca)", "Magnez (Mg)", "Żelazo (Fe)"];
+    let mut maps: Vec<LeafMap> = (0..6)
+        .map(|i| {
+            let (unit, k) = if i == FE { ("ppm s.m.", 1000.0) } else { ("mg/g s.m.", 1.0) };
+            map(names[i], unit, Some(CRITICAL[i] * k), leaf.content[i].iter().map(|x| x * k).collect())
+        })
+        .collect();
+    let percent = |v: Vec<f64>| v.into_iter().map(|x| 100.0 * x).collect();
+    maps.push(map("Sól w ścianach komórkowych", "mmol/l", None, leaf.apoplast.clone()));
+    maps.push(map("Potencjał wody w południe", "MPa", None, crate::blade::blade().drop.iter().map(|d| today.potential - today.fall * d).collect()));
+    maps.push(map("Turgor w południe", "MPa", None, leaf.turgor.clone()));
+    maps.push(map("Chlorofil", "% zdrowego", None, percent(leaf.chlorophyll.clone())));
+    maps.push(map("Martwa tkanka", "%", None, percent((0..leaf.turgor.len()).map(|x| leaf.dead_total(x)).collect())));
+    Ok(maps)
+}
+
+/// Maps of nutrients, salt and water inside one leaf
+async fn handle_leaf(body: axum::body::Bytes) -> axum::response::Response {
+    let q = match serde_json::from_slice(&body) {
+        Ok(q) => q,
+        Err(e) => return bad_request(format!("Nieprawidłowe dane: {e}")),
+    };
+    match tokio::task::spawn_blocking(move || run_leaf(q)).await {
+        Ok(Ok(r)) => Json(r).into_response(),
+        Ok(Err(e)) => bad_request(e),
+        Err(e) => bad_request(format!("Błąd symulacji: {e}")),
+    }
+}
+
+async fn handle_diagnose(body: axum::body::Bytes) -> axum::response::Response {
+    let cultivation = match serde_json::from_slice(&body) {
+        Ok(c) => c,
+        Err(e) => return bad_request(format!("Nieprawidłowe dane: {e}")),
+    };
+    match tokio::task::spawn_blocking(move || run_diagnosis(cultivation)).await {
+        Ok(Ok(r)) => Json(r).into_response(),
+        Ok(Err(e)) => bad_request(e),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: format!("Błąd symulacji: {e}") }),
+        )
+            .into_response(),
+    }
+}
+
+/// What the form needs: defaults, fertilizer types and symptom names
+async fn handle_catalog() -> Json<serde_json::Value> {
+    use crate::diagnosis::Symptom;
+    let blade = crate::blade::blade();
+    // What each shortage alone does to a leaf, as computed by the leaf model
+    let example = |s: Symptom| s.case().map(|c| crate::crop_graph::tissue_code(&c.leaf(35)));
+    Json(serde_json::json!({
+        "blade": {"cell": blade.cell, "vein": blade.tissue.iter().map(|t| u8::from(matches!(t, crate::blade::Tissue::Midrib | crate::blade::Tissue::SideVein))).collect::<Vec<_>>()},
+        "defaults": crate::crop::Cultivation::default(),
+        "fertilizers": crate::crop::catalog(),
+        "symptoms": Symptom::ALL.map(|s| serde_json::json!({"id": s, "label": s.label(), "example": example(s)})),
+        "critical": crate::crop::CRITICAL,
+    }))
 }
 
 async fn handle_health() -> Json<serde_json::Value> {
@@ -438,6 +546,9 @@ pub async fn start(config: ServerConfig) {
     let app = Router::new()
         .route("/api/health", get(handle_health))
         .route("/api/presets", get(handle_presets))
+        .route("/api/catalog", get(handle_catalog))
+        .route("/api/diagnose", post(handle_diagnose))
+        .route("/api/leaf", post(handle_leaf))
         .route("/api/simulate/run", post(handle_simulate))
         .route("/api/simulate/grow", post(handle_grow))
         .layer(cors)
@@ -448,6 +559,12 @@ pub async fn start(config: ServerConfig) {
     println!("  Listening on http://{}", addr);
     println!("  Open http://{} in your browser", addr);
 
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Cannot listen on {addr}: {e}. Use --port to choose another port.");
+            std::process::exit(1);
+        }
+    };
     axum::serve(listener, app).await.unwrap();
 }

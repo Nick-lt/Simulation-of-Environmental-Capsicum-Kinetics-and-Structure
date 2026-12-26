@@ -1,12 +1,15 @@
 use crate::feedback::FeedbackFunction;
-use crate::graph::{PlantGraph, TissueNode, TissueType, TransportEdge};
+use crate::graph::{NutrientState, PlantGraph, TissueNode, TissueType, TransportEdge};
+use crate::gravitropism::compute_gravitropic_factors;
 use crate::nutrients::{
     advance_calcium_transport, advance_nutrient_transport, ConsumptionRates,
     SoilConcentration, UptakeParams,
 };
 use crate::phenology::{advance_phenology, can_initiate_fruit, initiate_fruit, PhenologyThresholds};
-use crate::simulation::{rk4_step, write_state_to_graph, SimulationResult, StateVector};
+use crate::simulation::{rk4_step, step_count, write_state_to_graph, SimulationResult, StateVector};
 use crate::stress::{update_stress_factors, StressThresholds};
+use petgraph::graph::NodeIndex;
+use petgraph::visit::EdgeRef;
 
 /// =============================================================================
 /// GROWTH CONFIGURATION
@@ -28,8 +31,12 @@ pub struct GrowthConfig {
     /// Elongation zone length (mm) for computing dimensionless B = β·Lgz/γ
     pub elongation_zone_length_mm: f64,
     pub gravity_vector: [f64; 3],
+    /// Bias of PIN polarization along gravity (0 = none), see `compute_gravitropic_factors`
+    pub gravitropic_pin: f64,
     pub soil: SoilConcentration,
     pub fruit_interval: Option<usize>,
+    /// Form a leaf at every new shoot node (a phytomer is internode + node + leaf)
+    pub leaves: bool,
 }
 
 impl GrowthConfig {
@@ -39,7 +46,7 @@ impl GrowthConfig {
         self.graviceptive * self.elongation_zone_length_mm / self.proprioceptive
     }
 
-    /// Approximate convergence time (seconds): Tc ≈ 1/γ
+    /// Approximate convergence time (model time units): Tc ≈ 1/γ
     pub fn convergence_time(&self) -> f64 {
         1.0 / self.proprioceptive
     }
@@ -63,8 +70,10 @@ impl Default for GrowthConfig {
             proprioceptive: 3.0,
             elongation_zone_length_mm: 3.0,
             gravity_vector: crate::gravitropism::DEFAULT_GRAVITY,
+            gravitropic_pin: 0.0,
             soil: SoilConcentration::default(),
             fruit_interval: None,
+            leaves: true,
         }
     }
 }
@@ -73,396 +82,244 @@ impl Default for GrowthConfig {
 /// APICAL ELONGATION
 /// =============================================================================
 
-/// Find the nearest node below a meristem by Euclidean distance.
-fn find_downward_parent(graph: &PlantGraph, meristem: petgraph::graph::NodeIndex)
-    -> petgraph::graph::NodeIndex
-{
-    let meristem_pos = graph.graph[meristem].position;
-    let mut candidates: Vec<_> = graph.graph.edge_indices()
-        .filter(|&e| {
-            let (_, tgt) = graph.graph.edge_endpoints(e).unwrap();
-            tgt == meristem
-        })
-        .map(|e| {
-            let (src, _) = graph.graph.edge_endpoints(e).unwrap();
-            src
-        })
-        .collect();
-
-    if candidates.is_empty() {
-        panic!("Meristem {:?} has no incoming edges", meristem);
-    }
-
-    candidates.sort_by(|&a, &b| {
-        let da = (graph.graph[a].position[0] - meristem_pos[0]).powi(2)
-            + (graph.graph[a].position[1] - meristem_pos[1]).powi(2)
-            + (graph.graph[a].position[2] - meristem_pos[2]).powi(2);
-        let db = (graph.graph[b].position[0] - meristem_pos[0]).powi(2)
-            + (graph.graph[b].position[1] - meristem_pos[1]).powi(2)
-            + (graph.graph[b].position[2] - meristem_pos[2]).powi(2);
-        da.partial_cmp(&db).unwrap()
-    });
-    candidates[0]
+/// The axis segment (stem or root) that carries a meristem.
+fn axis_below(graph: &PlantGraph, meristem: NodeIndex) -> Option<NodeIndex> {
+    graph
+        .active_neighbors(meristem)
+        .into_iter()
+        .find(|&i| matches!(graph.graph[i].tissue_type, TissueType::Internode | TissueType::Root))
 }
 
-/// Apply apical elongation: insert a new internode behind a meristem
-/// and move the meristem forward. Old direct edges are zeroed out.
+/// Connect `upper` to `lower` with a strong transporter in the direction of auxin
+/// flow and a weak one against it.
+fn connect(graph: &mut PlantGraph, upper: NodeIndex, lower: NodeIndex, strength: f64) {
+    let (p, q) = (graph.graph[upper].position, graph.graph[lower].position);
+    let length = norm(sub(p, q)).max(0.1);
+    graph.add_edge(upper, lower, TransportEdge::new(length).with_transporter(strength));
+    graph.add_edge(lower, upper, TransportEdge::new(length).with_transporter(strength.min(0.01)));
+}
+
+/// Move `fraction` of one organ's nutrients into a new organ, conserving mass.
+fn split_nutrients(graph: &mut PlantGraph, from: NodeIndex, fraction: f64) -> NutrientState {
+    let n = &mut graph.graph[from].nutrients;
+    let part = |x: &mut f64| {
+        let moved = *x * fraction;
+        *x -= moved;
+        moved
+    };
+    NutrientState {
+        nitrogen: part(&mut n.nitrogen),
+        phosphorus: part(&mut n.phosphorus),
+        potassium: part(&mut n.potassium),
+        calcium: part(&mut n.calcium),
+        iron: part(&mut n.iron),
+        manganese: part(&mut n.manganese),
+    }
+}
+
+/// Insert a new axis segment behind a meristem and move the meristem forward.
+/// The replaced parent-meristem edges are deactivated. Undernourished meristems
+/// extend less.
+fn elongate(
+    graph: &mut PlantGraph,
+    meristem: NodeIndex,
+    config: &GrowthConfig,
+    segment_type: TissueType,
+    label: &str,
+    // (current direction, curvature) -> new curvature
+    bend: impl Fn(&[f64; 3], f64) -> f64,
+    // positive curvature turns the tip towards this direction
+    reference: [f64; 3],
+) -> Option<NodeIndex> {
+    let parent = axis_below(graph, meristem)?;
+    let tip = graph.graph[meristem].clone();
+    let dir = unit(sub(tip.position, graph.graph[parent].position));
+
+    let curvature = bend(&dir, tip.curvature);
+    let vigour = tip.nutrient_stress_factor.clamp(0.1, 1.0);
+    let length = config.extension_length * vigour;
+    let new_dir = crate::gravitropism::apply_curvature(&dir, curvature, length, &reference);
+
+    let replaced: Vec<_> = graph
+        .graph
+        .edges_connecting(parent, meristem)
+        .chain(graph.graph.edges_connecting(meristem, parent))
+        .map(|e| e.id())
+        .collect();
+    for e in replaced {
+        graph.graph[e].deactivate();
+    }
+
+    let nutrients = split_nutrients(graph, meristem, 0.5);
+    // The segment left behind is mature: it keeps the curvature it was formed with.
+    // The meristem itself always stays inside the elongation zone.
+    let mut segment = TissueNode::new(&format!("{label}_{}", graph.node_count()), segment_type, tip.position)
+        .with_auxin(tip.auxin * config.new_node_auxin_fraction)
+        .with_nutrients(nutrients)
+        .with_branch_order(tip.branch_order)
+        .with_gravitropic_set_point(tip.gravitropic_set_point)
+        .with_elongation_zone(0.0);
+    segment.curvature = curvature;
+    segment.nutrient_stress_factor = tip.nutrient_stress_factor;
+    let segment = graph.add_node(segment);
+
+    let node = &mut graph.graph[meristem];
+    node.curvature = curvature;
+    for k in 0..3 {
+        node.position[k] += new_dir[k] * length;
+    }
+
+    connect(graph, segment, parent, config.new_edge_strength);
+    connect(graph, meristem, segment, config.new_edge_strength);
+    Some(segment)
+}
+
+/// Shoot tip elongation: curvature follows dκ/dt = β·sin(θ − θ_GSA) − γ·κ.
+/// Returns the new internode, or `None` if the meristem is not attached to an axis.
 pub fn apply_apical_elongation(
     graph: &mut PlantGraph,
-    meristem_idx: petgraph::graph::NodeIndex,
+    meristem_idx: NodeIndex,
     config: &GrowthConfig,
-) {
-    let parent = find_downward_parent(graph, meristem_idx);
-
-    let meristem_pos = graph.graph[meristem_idx].position;
-    let meristem_auxin = graph.graph[meristem_idx].auxin;
-    let parent_pos = graph.graph[parent].position;
-
-    let dx = meristem_pos[0] - parent_pos[0];
-    let dy = meristem_pos[1] - parent_pos[1];
-    let dz = meristem_pos[2] - parent_pos[2];
-    let dir_len = (dx * dx + dy * dy + dz * dz).sqrt().max(0.001);
-    let nd = [dx / dir_len, dy / dir_len, dz / dir_len];
-    let dist_parent_old = dir_len;
-
-    // Update curvature using gravitropism-proprioception model with GSA:
-    // dκ/dt = α·sin(θ − θ_target) − β·κ
-    let current_curvature = graph.graph[meristem_idx].curvature;
+) -> Option<NodeIndex> {
     let set_point = graph.graph[meristem_idx].gravitropic_set_point;
-    let in_zone = graph.graph[meristem_idx].elongation_zone_remaining > 0.0;
-    let new_curvature = crate::gravitropism::update_curvature(
-        current_curvature,
-        &nd,
-        set_point,
-        config.graviceptive,
-        config.proprioceptive,
-        config.growth_interval,
-        in_zone,
-    );
-    graph.graph[meristem_idx].curvature = new_curvature;
-    // Deplete elongation zone over time
-    graph.graph[meristem_idx].elongation_zone_remaining =
-        (graph.graph[meristem_idx].elongation_zone_remaining - config.growth_interval).max(0.0);
-
-    // Compute set-point direction from GSA and current azimuth
-    let azimuth = nd[1].atan2(nd[0]);
-    let set_point_dir = crate::gravitropism::set_point_direction(set_point, azimuth);
-
-    // Apply accumulated curvature to get new growth direction
-    let growth_dir = crate::gravitropism::apply_curvature(&nd, new_curvature, config.extension_length, &set_point_dir);
-
-    // Zero out old direct edges between parent and meristem
-    for edge in graph.graph.edge_indices() {
-        let (src, tgt) = graph.graph.edge_endpoints(edge).unwrap();
-        if (src == parent && tgt == meristem_idx) || (src == meristem_idx && tgt == parent) {
-            graph.graph[edge].transporter_strength = 0.001;
-            graph.graph[edge].diffusion_coefficient = 0.0;
-        }
-    }
-
-    // New internode at the old meristem position
-    let new_label = format!("seg_{}", graph.node_count());
-    let new_node = graph.add_node(
-        TissueNode::new(&new_label, TissueType::Internode, meristem_pos)
-            .with_auxin(meristem_auxin * config.new_node_auxin_fraction),
-    );
-
-    // Move meristem forward in the (possibly corrected) growth direction
-    graph.graph[meristem_idx].position = [
-        meristem_pos[0] + growth_dir[0] * config.extension_length,
-        meristem_pos[1] + growth_dir[1] * config.extension_length,
-        meristem_pos[2] + growth_dir[2] * config.extension_length,
-    ];
-
-    // parent <-> new_internode
-    graph.add_edge(
-        new_node,
-        parent,
-        TransportEdge::new(dist_parent_old).with_transporter(config.new_edge_strength),
-    );
-    graph.add_edge(
-        parent,
-        new_node,
-        TransportEdge::new(dist_parent_old).with_transporter(0.01),
-    );
-
-    // new_internode <-> meristem
-    graph.add_edge(
+    elongate(
+        graph,
         meristem_idx,
-        new_node,
-        TransportEdge::new(config.extension_length).with_transporter(config.new_edge_strength),
-    );
-    graph.add_edge(
-        new_node,
-        meristem_idx,
-        TransportEdge::new(config.extension_length).with_transporter(0.01),
-    );
+        config,
+        TissueType::Internode,
+        "seg",
+        |dir, k| {
+            crate::gravitropism::update_curvature(
+                k, dir, set_point, config.graviceptive, config.proprioceptive, config.growth_interval, true,
+            )
+        },
+        // θ is measured from the vertical, so κ > 0 (θ > θ_GSA) must turn the tip up
+        // and κ < 0 must turn it outwards.
+        [0.0, 0.0, 1.0],
+    )
 }
 
-/// =============================================================================
-/// ROOT APICAL ELONGATION (apical-sensing AC model)
-/// =============================================================================
-
-/// Apply root apical elongation using the root-specific gravitropism model.
-///
-/// Uses the apical-sensing AC model where:
-/// - Sensing is at the tip only (θ_tip drives curvature throughout the growth zone)
-/// - Sign on graviceptive term is flipped (root steers TOWARD gravity)
-/// - Curvature is hard-frozen once a node exits the elongation zone
-///
-/// The root grows as a chain of TissueType::Root nodes, with the meristem at the tip.
+/// Root tip elongation, apical-sensing AC model: only the tip angle is sensed and
+/// positive curvature turns the root towards gravity.
 pub fn apply_root_elongation(
     graph: &mut PlantGraph,
-    meristem_idx: petgraph::graph::NodeIndex,
+    meristem_idx: NodeIndex,
     config: &GrowthConfig,
-) {
-    let parent = find_downward_parent(graph, meristem_idx);
-
-    let meristem_pos = graph.graph[meristem_idx].position;
-    let meristem_auxin = graph.graph[meristem_idx].auxin;
-    let parent_pos = graph.graph[parent].position;
-
-    let dx = meristem_pos[0] - parent_pos[0];
-    let dy = meristem_pos[1] - parent_pos[1];
-    let dz = meristem_pos[2] - parent_pos[2];
-    let dir_len = (dx * dx + dy * dy + dz * dz).sqrt().max(0.001);
-    let nd = [dx / dir_len, dy / dir_len, dz / dir_len];
-    let dist_parent_old = dir_len;
-
-    // Apical sensing: the tip's angle to gravity drives curvature for the whole growth zone.
-    // This is the key architectural difference from shoots — θ is evaluated once at the tip.
-    let tip_angle = crate::gravitropism::angle_from_vertical(&nd);
-
-    // Update curvature using root-specific model (flipped sign, tip angle only)
-    let current_curvature = graph.graph[meristem_idx].curvature;
-    let in_zone = graph.graph[meristem_idx].elongation_zone_remaining > 0.0;
-    let new_curvature = crate::gravitropism::update_root_curvature(
-        current_curvature,
-        tip_angle,
-        config.graviceptive,
-        config.proprioceptive,
-        config.growth_interval,
-        in_zone,
-    );
-    graph.graph[meristem_idx].curvature = new_curvature;
-
-    // Deplete elongation zone over time
-    graph.graph[meristem_idx].elongation_zone_remaining =
-        (graph.graph[meristem_idx].elongation_zone_remaining - config.growth_interval).max(0.0);
-
-    // Set-point direction: gravity (straight down). Positive curvature bends toward this.
-    let set_point_dir = [0.0, 0.0, -1.0];
-
-    // Apply accumulated curvature to get new growth direction
-    let growth_dir = crate::gravitropism::apply_curvature(
-        &nd,
-        new_curvature,
-        config.extension_length,
-        &set_point_dir,
-    );
-
-    // Zero out old direct edges between parent and meristem
-    for edge in graph.graph.edge_indices() {
-        let (src, tgt) = graph.graph.edge_endpoints(edge).unwrap();
-        if (src == parent && tgt == meristem_idx) || (src == meristem_idx && tgt == parent) {
-            graph.graph[edge].transporter_strength = 0.001;
-            graph.graph[edge].diffusion_coefficient = 0.0;
-        }
-    }
-
-    // New root segment at the old meristem position
-    let new_label = format!("root_seg_{}", graph.node_count());
-    let new_node = graph.add_node(
-        TissueNode::new(&new_label, TissueType::Root, meristem_pos)
-            .with_auxin(meristem_auxin * config.new_node_auxin_fraction),
-    );
-
-    // Move meristem forward in the (possibly corrected) growth direction
-    graph.graph[meristem_idx].position = [
-        meristem_pos[0] + growth_dir[0] * config.extension_length,
-        meristem_pos[1] + growth_dir[1] * config.extension_length,
-        meristem_pos[2] + growth_dir[2] * config.extension_length,
-    ];
-
-    // parent <-> new_root_segment
-    graph.add_edge(
-        new_node,
-        parent,
-        TransportEdge::new(dist_parent_old).with_transporter(config.new_edge_strength),
-    );
-    graph.add_edge(
-        parent,
-        new_node,
-        TransportEdge::new(dist_parent_old).with_transporter(0.01),
-    );
-
-    // new_root_segment <-> meristem
-    graph.add_edge(
+) -> Option<NodeIndex> {
+    elongate(
+        graph,
         meristem_idx,
-        new_node,
-        TransportEdge::new(config.extension_length).with_transporter(config.new_edge_strength),
-    );
-    graph.add_edge(
-        new_node,
-        meristem_idx,
-        TransportEdge::new(config.extension_length).with_transporter(0.01),
-    );
+        config,
+        TissueType::Root,
+        "root_seg",
+        |dir, k| {
+            crate::gravitropism::update_root_curvature(
+                k,
+                crate::gravitropism::angle_from_vertical(dir),
+                config.graviceptive,
+                config.proprioceptive,
+                config.growth_interval,
+                true,
+            )
+        },
+        [0.0, 0.0, -1.0],
+    )
+}
+
+/// Attach a leaf primordium to a shoot node, pointing in direction `dir`.
+fn add_leaf(graph: &mut PlantGraph, node: NodeIndex, dir: [f64; 3], length: f64) {
+    let p = graph.graph[node].position;
+    let nutrients = split_nutrients(graph, node, 0.5);
+    let order = graph.graph[node].branch_order;
+    let mut leaf = TissueNode::new(
+        &format!("leaf_{}", graph.node_count()),
+        TissueType::LeafPrimordium,
+        [p[0] + dir[0] * length, p[1] + dir[1] * length, p[2] + dir[2] * length],
+    )
+    .with_auxin(0.2)
+    .with_production(0.3) // young leaves export auxin into the stem
+    .with_degradation(0.3)
+    .with_branch_order(order)
+    .with_nutrients(nutrients);
+    leaf.nutrient_stress_factor = graph.graph[node].nutrient_stress_factor;
+    let leaf = graph.add_node(leaf);
+    connect(graph, leaf, node, 0.1);
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn unit(v: [f64; 3]) -> [f64; 3] {
+    let n = norm(v).max(1e-9);
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
+/// Divergence angle between successive leaves (spiral phyllotaxis)
+const GOLDEN_ANGLE: f64 = 2.399_963;
+
+/// Direction at `angle` from `axis`, turned by `azimuth` around it.
+fn lateral_direction(axis: [f64; 3], angle: f64, azimuth: f64) -> [f64; 3] {
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let helper = if axis[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let u = unit(cross(axis, helper));
+    let v = cross(axis, u);
+    let (sa, ca) = angle.sin_cos();
+    let (sz, cz) = azimuth.sin_cos();
+    unit([0, 1, 2].map(|k| ca * axis[k] + sa * (cz * u[k] + sz * v[k])))
 }
 
 /// =============================================================================
 /// LATERAL BRANCHING
 /// =============================================================================
 
-/// Find the apex meristem with highest z position (main shoot tip).
-fn find_main_apex(graph: &PlantGraph) -> Option<petgraph::graph::NodeIndex> {
-    graph.graph.node_indices()
-        .filter(|&i| graph.graph[i].tissue_type == TissueType::Meristem)
-        .max_by(|&a, &b| {
-            graph.graph[a].position[2]
-                .partial_cmp(&graph.graph[b].position[2])
-                .unwrap()
-        })
-}
-
-/// Find the internode directly below a meristem (the one connected by forward edge).
-fn find_internode_below(graph: &PlantGraph, meristem: petgraph::graph::NodeIndex)
-    -> Option<petgraph::graph::NodeIndex>
-{
-    graph.graph.edge_indices()
-        .filter(|&e| {
-            let (_src, tgt) = graph.graph.edge_endpoints(e).unwrap();
-            tgt == meristem
-        })
-        .find(|&e| {
-            let (src, _) = graph.graph.edge_endpoints(e).unwrap();
-            graph.graph[src].tissue_type == TissueType::Internode
-        })
-        .map(|e| {
-            let (src, _) = graph.graph.edge_endpoints(e).unwrap();
-            src
-        })
-}
-
-/// Create a lateral meristem branching off from the newest internode.
-/// Two laterals are created symmetrically at +branch_angle and -branch_angle.
-pub fn apply_lateral_branching(
-    graph: &mut PlantGraph,
-    config: &GrowthConfig,
-) {
-    let apex = match find_main_apex(graph) {
-        Some(a) => a,
-        None => return,
-    };
-    let internode = match find_internode_below(graph, apex) {
-        Some(i) => i,
-        None => return,
+/// Fork the main axis: two lateral meristems at ±`branch_angle` from the newest
+/// internode of the main shoot. Successive forks are turned by the golden angle.
+pub fn apply_lateral_branching(graph: &mut PlantGraph, config: &GrowthConfig) {
+    // Main shoot apex: branch order 0 and carried by a stem, not by a root
+    let Some((apex, internode)) = graph.graph.node_indices().find_map(|i| {
+        let n = &graph.graph[i];
+        if n.tissue_type != TissueType::Meristem || n.branch_order != 0 {
+            return None;
+        }
+        let below = axis_below(graph, i)?;
+        (graph.graph[below].tissue_type == TissueType::Internode).then_some((i, below))
+    }) else {
+        return;
     };
 
-    let internode_pos = graph.graph[internode].position;
-    let apex_pos = graph.graph[apex].position;
+    let origin = graph.graph[internode].position;
+    let axis = unit(sub(graph.graph[apex].position, origin));
+    let length = config.extension_length * 0.7;
+    let azimuth = internode.index() as f64 * GOLDEN_ANGLE;
+    let order = graph.graph[internode].branch_order + 1;
 
-    // Axis direction (from internode toward apex)
-    let dx = apex_pos[0] - internode_pos[0];
-    let dy = apex_pos[1] - internode_pos[1];
-    let dz = apex_pos[2] - internode_pos[2];
-    let dir_len = (dx * dx + dy * dy + dz * dz).sqrt().max(0.001);
-    let axis = [dx / dir_len, dy / dir_len, dz / dir_len];
-    let branch_len = config.extension_length * 0.7;
-
-    // Build orthonormal basis: perp1, perp2 perpendicular to axis
-    let helper = if axis[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-    let perp1 = [
-        axis[1] * helper[2] - axis[2] * helper[1],
-        axis[2] * helper[0] - axis[0] * helper[2],
-        axis[0] * helper[1] - axis[1] * helper[0],
-    ];
-    let p1_len = (perp1[0] * perp1[0] + perp1[1] * perp1[1] + perp1[2] * perp1[2]).sqrt().max(0.001);
-    let perp1 = [perp1[0] / p1_len, perp1[1] / p1_len, perp1[2] / p1_len];
-    let perp2 = [
-        axis[1] * perp1[2] - axis[2] * perp1[1],
-        axis[2] * perp1[0] - axis[0] * perp1[2],
-        axis[0] * perp1[1] - axis[1] * perp1[0],
-    ];
-
-    // Two lateral buds branching symmetrically relative to the main axis
-    let (sa, ca) = (config.branch_angle.sin(), config.branch_angle.cos().max(0.3));
-    for (side, angle_sign) in [("L", 1.0), ("R", -1.0)] {
-        let lateral_dir = [
-            ca * axis[0] + angle_sign * sa * perp1[0],
-            ca * axis[1] + angle_sign * sa * perp1[1],
-            ca * axis[2] + angle_sign * sa * perp1[2],
-        ];
-        let ld_len = (lateral_dir[0] * lateral_dir[0] + lateral_dir[1] * lateral_dir[1] + lateral_dir[2] * lateral_dir[2]).sqrt().max(0.001);
-        let lateral_dir = [lateral_dir[0] / ld_len, lateral_dir[1] / ld_len, lateral_dir[2] / ld_len];
-
-        let lateral_pos = [
-            internode_pos[0] + lateral_dir[0] * branch_len,
-            internode_pos[1] + lateral_dir[1] * branch_len,
-            internode_pos[2] + lateral_dir[2] * branch_len,
-        ];
-
-        let parent_branch_order = graph.graph[internode].branch_order;
-        let child_branch_order = parent_branch_order + 1;
-        let child_gsa = crate::gravitropism::default_gsa(child_branch_order);
-
-        let lateral = graph.add_node(
-            TissueNode::new(
-                &format!("lat_{}_{}", side, graph.node_count()),
-                TissueType::Meristem,
-                lateral_pos,
-            )
-            .with_production(1.5)
-            .with_auxin(0.5)
-            .with_branch_order(child_branch_order)
-            .with_gravitropic_set_point(child_gsa)
-            .with_elongation_zone(30.0),
-        );
-
-        let dist = ((lateral_pos[0] - internode_pos[0]).powi(2)
-            + (lateral_pos[1] - internode_pos[1]).powi(2)
-            + (lateral_pos[2] - internode_pos[2]).powi(2))
-            .sqrt()
-            .max(0.1);
-
-        graph.add_edge(
-            internode,
-            lateral,
-            TransportEdge::new(dist).with_transporter(config.new_edge_strength * 0.5),
-        );
-        graph.add_edge(
-            lateral,
-            internode,
-            TransportEdge::new(dist).with_transporter(0.01),
-        );
-
-        // Add a leaf primordium at the branching point
-        let leaf_label = format!("lf_{}_{}", side, graph.node_count());
-        let leaf_pos = [
-            internode_pos[0] + lateral_dir[0] * branch_len * 0.4 + perp2[0] * 0.15,
-            internode_pos[1] + lateral_dir[1] * branch_len * 0.4 + perp2[1] * 0.15,
-            internode_pos[2] + lateral_dir[2] * branch_len * 0.4 + perp2[2] * 0.15,
-        ];
-        let leaf = graph.add_node(
-            TissueNode::new(&leaf_label, TissueType::LeafPrimordium, leaf_pos)
-                .with_auxin(0.2)
-                .with_degradation(0.3),
-        );
-        let leaf_dist = 0.3_f64.max(
-            ((leaf_pos[0] - lateral_pos[0]).powi(2)
-                + (leaf_pos[1] - lateral_pos[1]).powi(2)
-                + (leaf_pos[2] - lateral_pos[2]).powi(2))
-                .sqrt(),
-        );
-        graph.add_edge(
-            lateral,
-            leaf,
-            TransportEdge::new(leaf_dist).with_transporter(0.1),
-        );
-        graph.add_edge(
-            leaf,
-            lateral,
-            TransportEdge::new(leaf_dist).with_transporter(0.01),
-        );
+    for (side, turn) in [("L", 0.0), ("R", std::f64::consts::PI)] {
+        let dir = lateral_direction(axis, config.branch_angle, azimuth + turn);
+        let nutrients = split_nutrients(graph, internode, 0.25);
+        let mut bud = TissueNode::new(
+            &format!("lat_{}_{}", side, graph.node_count()),
+            TissueType::Meristem,
+            [0, 1, 2].map(|k| origin[k] + dir[k] * length),
+        )
+        .with_production(1.5)
+        .with_auxin(0.5)
+        .with_branch_order(order)
+        .with_gravitropic_set_point(crate::gravitropism::default_gsa(order))
+        .with_nutrients(nutrients);
+        bud.nutrient_stress_factor = graph.graph[internode].nutrient_stress_factor;
+        let bud = graph.add_node(bud);
+        connect(graph, bud, internode, config.new_edge_strength);
+        // Every lateral arises in the axil of a leaf, which belongs to the main axis
+        if !config.leaves {
+            add_leaf(graph, internode, dir, length * 0.6);
+        }
     }
 }
 
@@ -477,105 +334,87 @@ pub fn run_simulation_with_growth(
     growth_config: &GrowthConfig,
 ) -> SimulationResult {
     let params = graph.params;
-    let n_steps = (params.total_time / params.dt).ceil() as usize;
-    let growth_step_interval = (growth_config.growth_interval / params.dt).round() as usize;
+    let n_steps = step_count(params.total_time, params.dt);
+    let growth_every = (growth_config.growth_interval / params.dt).round().max(1.0) as usize;
+    let export_every = params.export_interval.max(1);
 
-    let mut state = StateVector::from_graph(graph);
-    let mut times = Vec::new();
-    let mut states = Vec::new();
-    let mut step_n_nodes = Vec::new();
-    let mut step_n_edges = Vec::new();
-
-    times.push(0.0);
-    states.push(state.data.clone());
-    step_n_nodes.push(state.n_nodes);
-    step_n_edges.push(state.n_edges);
-
-    let mut growth_event_count = 0usize;
     let uptake = UptakeParams::default();
     let consumption = ConsumptionRates::default();
     let pheno = PhenologyThresholds::default();
     let stress_thresholds = StressThresholds::default();
+    let pin_factors = |graph: &PlantGraph| {
+        (growth_config.gravitropic_pin > 0.0).then(|| {
+            compute_gravitropic_factors(graph, &growth_config.gravity_vector, growth_config.gravitropic_pin)
+        })
+    };
 
-    for step in 0..n_steps {
-        let new_data = rk4_step(graph, &state, feedback, params.dt, None);
-        state.data = new_data;
+    let mut state = StateVector::from_graph(graph);
+    let mut factors = pin_factors(graph);
+    let mut result = SimulationResult::new();
+    result.record(0.0, &state);
+    let mut events = 0usize;
 
-        if growth_step_interval > 0 && (step + 1) % growth_step_interval == 0 {
+    for step in 1..=n_steps {
+        state.data = rk4_step(graph, &state, feedback, params.dt, factors.as_deref());
+
+        if step % growth_every == 0 {
             write_state_to_graph(graph, &state);
-            growth_event_count += 1;
+            events += 1;
+            growth_event(graph, growth_config, events, &pheno);
 
-            advance_phenology(graph, growth_config.growth_interval, &pheno);
-
-            // Grow all existing meristems (main apex + laterals)
-            let meristems: Vec<_> = graph.graph.node_indices()
-                .filter(|&i| graph.graph[i].tissue_type == TissueType::Meristem)
-                .collect();
-            for &m in &meristems {
-                if graph.graph.node_weight(m).is_some() {
-                    // Check if this meristem is a root tip (parent is Root tissue)
-                    let parent = find_downward_parent(graph, m);
-                    if graph.graph[parent].tissue_type == TissueType::Root {
-                        // Root elongation uses the apical-sensing AC model
-                        apply_root_elongation(graph, m, growth_config);
-                    } else {
-                        // Shoot elongation uses the standard GSA-based model
-                        apply_apical_elongation(graph, m, growth_config);
-                    }
-                }
-            }
-
-            // Create lateral branches at configured interval
-            if let Some(bi) = growth_config.branch_interval {
-                if bi > 0 && growth_event_count.is_multiple_of(bi) {
-                    apply_lateral_branching(graph, growth_config);
-                }
-            }
-
-            // Fruit initiation at mature internodes near lateral meristems
-            if let Some(fi) = growth_config.fruit_interval {
-                if fi > 0 && growth_event_count.is_multiple_of(fi) {
-                    let candidates: Vec<_> = graph.graph.node_indices()
-                        .filter(|&i| can_initiate_fruit(graph, i))
-                        .collect();
-                    for &c in &candidates {
-                        initiate_fruit(graph, c, graph.graph[c].auxin);
-                    }
-                }
-            }
-
-            // Nutrient transport (N/P/K + Ca) and stress update
-            let n_substeps = 5usize;
-            let sub_dt = growth_config.growth_interval / n_substeps as f64;
-            for _ in 0..n_substeps {
+            let sub_dt = growth_config.growth_interval / 5.0;
+            for _ in 0..5 {
                 advance_nutrient_transport(graph, sub_dt, &growth_config.soil, &uptake, &consumption);
                 advance_calcium_transport(
-                    graph, sub_dt,
-                    growth_config.soil.calcium,
-                    uptake.km_ca, uptake.vmax_ca,
-                    1.0,
+                    graph, sub_dt, growth_config.soil.calcium, uptake.km_ca, uptake.vmax_ca, 1.0,
                 );
             }
             update_stress_factors(graph, &stress_thresholds);
 
             state = StateVector::from_graph(graph);
+            factors = pin_factors(graph);
         }
 
-        if (step + 1) % params.export_interval == 0 {
-            times.push((step + 1) as f64 * params.dt);
-            states.push(state.data.clone());
-            step_n_nodes.push(state.n_nodes);
-            step_n_edges.push(state.n_edges);
+        if step % export_every == 0 || step == n_steps {
+            result.record(step as f64 * params.dt, &state);
         }
     }
 
-    SimulationResult {
-        times,
-        states,
-        step_n_nodes,
-        step_n_edges,
-        edge_to_idx: state.edge_to_idx,
-        idx_to_edge: state.idx_to_edge,
+    write_state_to_graph(graph, &state);
+    result
+}
+
+/// One growth event: ageing, elongation of all tips, branching, fruit set.
+fn growth_event(graph: &mut PlantGraph, config: &GrowthConfig, event: usize, pheno: &PhenologyThresholds) {
+    advance_phenology(graph, config.growth_interval, pheno);
+
+    let meristems: Vec<_> = graph
+        .graph
+        .node_indices()
+        .filter(|&i| graph.graph[i].tissue_type == TissueType::Meristem)
+        .collect();
+    for m in meristems {
+        let Some(below) = axis_below(graph, m) else { continue };
+        if graph.graph[below].tissue_type == TissueType::Root {
+            apply_root_elongation(graph, m, config);
+        } else if let Some(node) = apply_apical_elongation(graph, m, config) {
+            if config.leaves {
+                let axis = unit(sub(graph.graph[m].position, graph.graph[node].position));
+                let azimuth = event as f64 * GOLDEN_ANGLE;
+                add_leaf(graph, node, lateral_direction(axis, 1.1, azimuth), config.extension_length * 0.6);
+            }
+        }
+    }
+
+    if config.branch_interval.is_some_and(|b| b > 0 && event % b == 0) {
+        apply_lateral_branching(graph, config);
+    }
+
+    if config.fruit_interval.is_some_and(|f| f > 0 && event % f == 0) {
+        let forks: Vec<_> = graph.graph.node_indices().filter(|&i| can_initiate_fruit(graph, i)).collect();
+        for i in forks {
+            initiate_fruit(graph, i, graph.graph[i].auxin);
+        }
     }
 }
 
@@ -654,6 +493,8 @@ mod tests {
             gravity_vector: crate::gravitropism::DEFAULT_GRAVITY,
             soil: crate::nutrients::SoilConcentration::default(),
             fruit_interval: None,
+            gravitropic_pin: 0.0,
+            leaves: false,
         };
 
         let result = run_simulation_with_growth(&mut graph, feedback, &config);
@@ -716,6 +557,8 @@ mod tests {
             gravity_vector: crate::gravitropism::DEFAULT_GRAVITY,
             soil: crate::nutrients::SoilConcentration::default(),
             fruit_interval: None,
+            gravitropic_pin: 0.0,
+            leaves: false,
         };
 
         let _ = run_simulation_with_growth(&mut graph, feedback, &config);
@@ -749,6 +592,8 @@ mod tests {
             gravity_vector: crate::gravitropism::DEFAULT_GRAVITY,
             soil: crate::nutrients::SoilConcentration::default(),
             fruit_interval: None,
+            gravitropic_pin: 0.0,
+            leaves: false,
         };
 
         let _ = run_simulation_with_growth(&mut graph, feedback, &config);

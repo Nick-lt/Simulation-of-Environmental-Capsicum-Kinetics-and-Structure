@@ -1,511 +1,223 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pl">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Capsicum FSPM — Web UI</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
-<style>
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body { font-family: system-ui, -apple-system, sans-serif; background: #f5f7fa; color: #1a1a2e; padding: 20px; }
-.container { max-width: 1400px; margin: 0 auto; }
-h1 { font-size: 1.5rem; margin-bottom: 4px; color: #16213e; }
-.subtitle { color: #555; font-size: 0.9rem; margin-bottom: 20px; }
-.row { display: flex; gap: 20px; flex-wrap: wrap; }
-.col { flex: 1; min-width: 320px; }
-.card { background: #fff; border-radius: 12px; padding: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); margin-bottom: 20px; }
-.card h3 { font-size: 1rem; margin-bottom: 12px; color: #16213e; border-bottom: 1px solid #eee; padding-bottom: 8px; }
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.form-group { display: flex; flex-direction: column; }
-.form-group label { font-size: 0.75rem; color: #666; margin-bottom: 2px; text-transform: uppercase; letter-spacing: 0.5px; }
-.form-group input, .form-group select { padding: 6px 10px; border: 1px solid #ddd; border-radius: 6px; font-size: 0.85rem; }
-.form-group input:focus, .form-group select:focus { outline: none; border-color: #4a6fa5; }
-.full-width { grid-column: 1 / -1; }
-.tabs { display: flex; gap: 0; margin-bottom: 16px; }
-.tab { padding: 10px 24px; cursor: pointer; border: 1px solid #ddd; background: #f9f9f9; font-size: 0.85rem; font-weight: 500; }
-.tab:first-child { border-radius: 8px 0 0 8px; }
-.tab:last-child { border-radius: 0 8px 8px 0; }
-.tab.active { background: #16213e; color: #fff; border-color: #16213e; }
-.tab-content { display: none; }
-.tab-content.active { display: block; }
-.btn { padding: 10px 28px; background: #16213e; color: #fff; border: none; border-radius: 8px; cursor: pointer; font-size: 0.9rem; font-weight: 600; margin-top: 12px; }
-.btn:hover { background: #1a2a4a; }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.stats { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }
-.stat { flex: 1; min-width: 100px; background: #f0f4f8; border-radius: 8px; padding: 12px; text-align: center; }
-.stat .value { font-size: 1.4rem; font-weight: 700; color: #16213e; }
-.stat .label { font-size: 0.7rem; color: #666; text-transform: uppercase; letter-spacing: 0.5px; }
-.stat .value.can { color: #2e7d32; }
-.stat .value.no-can { color: #c62828; }
-#chart-container { position: relative; height: 250px; }
-#graph-container { width: 100%; height: 500px; border-radius: 8px; overflow: hidden; background: #0a0a1a; position: relative; }
-#graph-container canvas { display: block; }
-.error { color: #c62828; font-size: 0.85rem; margin-top: 8px; }
-.info { background: #e3f2fd; border-left: 4px solid #1976d2; padding: 10px 14px; border-radius: 4px; font-size: 0.85rem; margin-bottom: 12px; }
-@media (max-width: 768px) { .form-grid { grid-template-columns: 1fr; } .row { flex-direction: column; } }
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capsicum: diagnoza uprawy papryki</title>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div class="container">
-  <h1>Capsicum FSPM — Simulation Dashboard</h1>
-  <div class="subtitle">Functional-Structural Plant Model: auxin transport canalization with dynamic growth</div>
+<header>
+  <h1>Capsicum</h1>
+  <nav role="tablist">
+    <button role="tab" data-tab="diagnosis" aria-selected="true">Diagnoza uprawy</button>
+    <button role="tab" data-tab="lab" aria-selected="false">Laboratorium auksyny</button>
+  </nav>
+</header>
 
-  <div class="tabs">
-    <div class="tab active" data-tab="static" onclick="switchTab('static')">Static Simulation</div>
-    <div class="tab" data-tab="growth" onclick="switchTab('growth')">Growth Simulation</div>
-  </div>
+<main id="tab-diagnosis" class="layout">
+  <form id="crop-form" novalidate>
+    <fieldset>
+      <legend>Roślina</legend>
+      <label class="wide">Rodzaj
+        <select data-path="plant.kind">
+          <option value="bell">Papryka słodka (duże owoce)</option>
+          <option value="annuum_chili">Chili C. annuum (cayenne, jalapeño)</option>
+          <option value="chinense">C. chinense (habanero)</option>
+          <option value="baccatum">C. baccatum (aji)</option>
+          <option value="frutescens">C. frutescens (tabasco, piri-piri)</option>
+        </select></label>
+      <label class="wide">Stan na początku
+        <select data-path="plant.start">
+          <option value="seedling">Siewka</option>
+          <option value="transplant">Rozsada do posadzenia</option>
+          <option value="flowering">Roślina zaczyna kwitnąć</option>
+        </select></label>
+      <label>Dni w tych warunkach <input type="number" data-path="days" min="1" step="1"></label>
+      <label>Miejsce na roślinę, m² <input type="number" data-path="plant.spacing_m2" min="0" step="0.05"></label>
+    </fieldset>
 
-  <div class="row">
-    <div class="col" style="max-width:420px">
-      <div id="tab-static" class="tab-content active">
-        <div class="card">
-          <h3>Parameters</h3>
-          <div class="form-grid">
-            <div class="form-group full-width"><label>Preset</label><select id="s-preset"><option>apical-bud</option></select></div>
-            <div class="form-group full-width"><label>Feedback</label><select id="s-feedback"><option>quadratic</option></select></div>
-            <div class="form-group"><label>Alpha (α)</label><input id="s-alpha" type="number" value="2.0" step="0.1"></div>
-            <div class="form-group"><label>Beta (β)</label><input id="s-beta" type="number" value="0.5" step="0.1"></div>
-            <div class="form-group"><label>Feedback K</label><input id="s-feedback-k" type="number" value="0.3" step="0.05"></div>
-            <div class="form-group"><label>Time step (dt)</label><input id="s-dt" type="number" value="0.01" step="0.001"></div>
-            <div class="form-group"><label>Total time (s)</label><input id="s-total-time" type="number" value="100" step="10"></div>
-            <div class="form-group"><label>Seed</label><input id="s-seed" type="number" value="42"></div>
-          </div>
-          <button class="btn" id="s-run-btn" onclick="runStatic()">Run Simulation</button>
-          <div class="error" id="s-error"></div>
-        </div>
-      </div>
+    <fieldset>
+      <legend>Światło</legend>
+      <label class="wide">Co wiesz o świetle?
+        <select data-path="light.mode">
+          <option value="sun">Ile godzin słońca dziennie</option>
+          <option value="lamp">Lampa: PPFD i czas świecenia</option>
+          <option value="lux">Pomiar luksomierzem lub telefonem</option>
+          <option value="dli">Znam DLI</option>
+        </select></label>
+      <label data-light="sun">Pełne słońce, h/dzień <input type="number" data-path="light.hours" min="0" step="0.5"></label>
+      <label data-light="sun">Miesiąc <select data-path="light.month" data-number id="month"></select></label>
+      <label data-light="sun">Miejsce
+        <select data-path="light.place">
+          <option value="outdoor">Otwarte (ogród)</option>
+          <option value="balcony">Balkon, taras</option>
+          <option value="greenhouse">Szklarnia, tunel</option>
+          <option value="windowsill">Parapet w domu</option>
+        </select></label>
+      <label data-light="sun">Szerokość geogr., ° <input type="number" data-path="light.latitude" step="1"></label>
+      <label data-light="lamp">PPFD, µmol/m²/s <input type="number" data-path="light.ppfd" min="0" step="10"></label>
+      <label data-light="lamp">Świeci, h/dzień <input type="number" data-path="light.hours" min="0" step="1"></label>
+      <label data-light="lux">Średnio, lx <input type="number" data-path="light.lux" min="0" step="1000"></label>
+      <label data-light="lux">Przez, h/dzień <input type="number" data-path="light.hours" min="0" step="1"></label>
+      <label data-light="lux" class="wide">Źródło
+        <select data-path="light.source"><option value="sun">Słońce</option><option value="white_led">Białe LED-y</option></select></label>
+      <label data-light="dli" class="wide">DLI, mol/m²/dzień <input type="number" data-path="light.dli" min="0" step="1"></label>
+    </fieldset>
 
-      <div id="tab-growth" class="tab-content">
-        <div class="card">
-          <h3>Parameters</h3>
-          <div class="form-grid">
-            <div class="form-group full-width"><label>Feedback</label><select id="g-feedback"><option>quadratic</option></select></div>
-            <div class="form-group"><label>Alpha (α)</label><input id="g-alpha" type="number" value="2.0" step="0.1"></div>
-            <div class="form-group"><label>Beta (β)</label><input id="g-beta" type="number" value="0.5" step="0.1"></div>
-            <div class="form-group"><label>Feedback K</label><input id="g-feedback-k" type="number" value="0.3" step="0.05"></div>
-            <div class="form-group"><label>Time step (dt)</label><input id="g-dt" type="number" value="0.01" step="0.001"></div>
-            <div class="form-group"><label>Total time (s)</label><input id="g-total-time" type="number" value="30.0" step="5"></div>
-            <div class="form-group"><label>Growth interval (s)</label><input id="g-growth-interval" type="number" value="1.5" step="0.5"></div>
-            <div class="form-group"><label>Extension (mm)</label><input id="g-ext-length" type="number" value="1.2" step="0.1"></div>
-            <div class="form-group"><label>Branch interval (events)</label><input id="g-branch-interval" type="number" value="4" step="1" min="0"></div>
-            <div class="form-group"><label>Branch angle (°)</label><input id="g-branch-angle" type="number" value="45" step="5"></div>
-            <div class="form-group"><label>Gravitropic PIN sens.</label><input id="g-grav-pin" type="number" value="0.3" step="0.1" min="0" max="2"></div>
-            <div class="form-group"><label>Gravitropic growth sens.</label><input id="g-grav-growth" type="number" value="0.2" step="0.05" min="0" max="1"></div>
-            <div class="form-group"><label>Seed</label><input id="g-seed" type="number" value="42"></div>
-            <div class="form-group"><label>Soil N (mmol/L)</label><input id="g-soil-n" type="number" value="5.0" step="0.5"></div>
-            <div class="form-group"><label>Soil P (mmol/L)</label><input id="g-soil-p" type="number" value="2.0" step="0.5"></div>
-            <div class="form-group"><label>Soil K (mmol/L)</label><input id="g-soil-k" type="number" value="3.0" step="0.5"></div>
-            <div class="form-group"><label>Soil Ca (mmol/L)</label><input id="g-soil-ca" type="number" value="2.0" step="0.5"></div>
-            <div class="form-group"><label>Fruit interval (events)</label><input id="g-fruit-interval" type="number" value="0" step="1" min="0"></div>
-        </div>
-        <div class="card" style="margin-top:4px">
-          <h3>Organ Legend</h3>
-          <div style="font-size:0.7rem; line-height:1.8">
-            <div><span style="color:#ffaa00;font-size:1rem">●</span> Meristem (apex/bud)</div>
-            <div><span style="color:#4488ff;font-size:1rem">●</span> Internode (stem)</div>
-            <div><span style="color:#44cc44;font-size:1rem">●</span> Leaf primordium</div>
-            <div><span style="color:#dd2222;font-size:1rem">●</span> Fruit</div>
-            <div><span style="color:#886644;font-size:1rem">●</span> Root</div>
-            <hr style="margin:6px 0; border-color:#eee">
-            <div>Red tint = nutrient stress</div>
-            <div>Green = well-nourished</div>
-          </div>
-        </div>
-        <button class="btn" id="g-run-btn" onclick="runGrowth()">Run Growth Simulation</button>
-          <div class="error" id="g-error"></div>
-        </div>
-      </div>
+    <fieldset>
+      <legend>Klimat</legend>
+      <label>Temperatura w dzień, °C <input type="number" data-path="climate.t_day" step="1"></label>
+      <label>Temperatura w nocy, °C <input type="number" data-path="climate.t_night" step="1"></label>
+      <label>Wilgotność powietrza, % <input type="number" data-path="climate.humidity" min="0" max="100" step="5"></label>
+      <label>Deszcz, mm/tydzień <input type="number" data-path="climate.rain_mm_week" min="0" step="5"></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Woda</legend>
+      <label>pH wody przy podlewaniu <input type="number" data-path="water.ph" step="0.1"></label>
+      <label>Wodorowęglany HCO₃, mg/l <input type="number" data-path="water.hco3" data-optional min="0" step="10" placeholder="nie wiem"></label>
+      <label>Wapń, mg/l <input type="number" data-path="water.ca" min="0" step="5"></label>
+      <label>Magnez, mg/l <input type="number" data-path="water.mg" min="0" step="1"></label>
+      <label class="wide">Sód, mg/l <input type="number" data-path="water.na" min="0" step="5"></label>
+      <div class="inline wide"><label>Znam tylko twardość, °dH <input type="number" id="dh" min="0" step="1"></label>
+        <button type="button" id="dh-apply">Przelicz</button></div>
+      <p class="hint wide">Te liczby są w analizie wody na stronie Twoich wodociągów. Jeśli zakwaszasz wodę, wpisz pH po zakwaszeniu, ale HCO₃ sprzed zakwaszenia.</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Podłoże</legend>
+      <label class="wide">Rodzaj
+        <select data-path="medium.kind">
+          <option value="peat">Ziemia do warzyw / torf</option>
+          <option value="coco">Kokos</option>
+          <option value="loam">Ziemia ogrodowa (gliniasta)</option>
+          <option value="sand">Ziemia piaszczysta</option>
+          <option value="clay">Ciężka glina</option>
+          <option value="perlite">Perlit / uprawa bezglebowa</option>
+        </select></label>
+      <label>pH podłoża na początku <input type="number" data-path="medium.ph" step="0.1"></label>
+      <label>Objętość dla korzeni, l <input type="number" data-path="medium.volume_l" min="0" step="1"></label>
+      <label class="check"><input type="checkbox" data-path="medium.drains"> Nadmiar wody odpływa</label>
+      <label class="check"><input type="checkbox" data-path="medium.in_ground"> Rośnie w gruncie</label>
+      <details class="wide"><summary>Wynik badania ziemi (mg/l, opcjonalnie)</summary>
+        <div class="grid5">
+          <label>N <input type="number" data-path="medium.n" data-optional min="0"></label>
+          <label>P <input type="number" data-path="medium.p" data-optional min="0"></label>
+          <label>K <input type="number" data-path="medium.k" data-optional min="0"></label>
+          <label>Ca <input type="number" data-path="medium.ca" data-optional min="0"></label>
+          <label>Mg <input type="number" data-path="medium.mg" data-optional min="0"></label>
+        </div></details>
+    </fieldset>
+
+    <fieldset>
+      <legend>Podlewanie</legend>
+      <label class="check wide"><input type="checkbox" data-path="irrigation.when_dry" id="when-dry"> Podlewam, gdy podłoże przeschnie, aż lekko odpłynie</label>
+      <label data-fixed>Litrów na raz <input type="number" data-path="irrigation.litres" min="0" step="0.1"></label>
+      <label data-fixed>Co ile dni <input type="number" data-path="irrigation.every_days" min="1" step="1"></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Nawozy</legend>
+      <div id="fertilizers" class="wide"></div>
+      <label class="wide">Dodaj nawóz
+        <select id="add-fertilizer"><option value="">wybierz typ, skład poprawisz z etykiety…</option></select></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Co widzisz na swojej roślinie?</legend>
+      <p class="hint wide">Zaznacz objawy, a porównam je z symulacją. Możesz zostawić puste.</p>
+      <div id="symptoms" class="wide"></div>
+    </fieldset>
+
+    <div class="actions">
+      <button type="submit" class="primary" id="run">Diagnozuj</button>
+      <button type="button" id="save">Zapisz dane</button>
+      <button type="button" id="load">Wczytaj</button>
+      <button type="button" id="reset">Przywróć przykład</button>
+      <input type="file" id="file" accept="application/json,.json" hidden>
     </div>
+    <p class="error" id="form-error" role="alert"></p>
+  </form>
 
-    <div class="col" style="flex:2">
-      <div class="card">
-        <h3>Metrics</h3>
-        <div id="chart-container"><canvas id="metrics-chart"></canvas></div>
+  <section id="results" aria-live="polite">
+    <div id="report"></div>
+    <div id="plant-panel" class="panel" hidden>
+      <h2>Roślina w symulacji</h2>
+      <div class="toolbar">
+        <label class="slider">Dzień <output id="day-label"></output><input type="range" id="day" min="0" step="1"></label>
+        <select id="colour" aria-label="Kolorowanie rośliny">
+          <option value="health">Kolory: kondycja</option>
+          <option value="auxin">Kolory: auksyna i wiązki przewodzące</option>
+        </select>
       </div>
-      <div class="card">
-        <h3>3D Graph</h3>
-        <div id="graph-container"><div id="graph-info" class="info">Run a simulation to see the 3D graph</div></div>
-      </div>
-      <div class="card">
-        <h3>Summary</h3>
-        <div class="stats" id="summary-stats">
-          <div class="stat"><div class="value" id="stat-nodes">—</div><div class="label">Nodes</div></div>
-          <div class="stat"><div class="value" id="stat-edges">—</div><div class="label">Edges</div></div>
-          <div class="stat"><div class="value" id="stat-canalized">—</div><div class="label">Canalized Edges</div></div>
-          <div class="stat"><div class="value" id="stat-ci">—</div><div class="label">Canalization Index</div></div>
-        </div>
-      </div>
+      <div id="plant-view" class="view"></div>
+      <p class="hint" id="plant-note"></p>
+      <div id="closeup"></div>
+      <div id="root-zone" class="closeup"></div>
     </div>
-  </div>
-</div>
+    <div id="charts-panel" class="panel" hidden>
+      <h2>Przebieg dzień po dniu</h2>
+      <div id="charts" class="charts"></div>
+      <details><summary>Tabela</summary><div id="table" class="scroll"></div></details>
+    </div>
+    <div id="assumptions" class="panel" hidden></div>
+  </section>
+</main>
 
-<script>
-// ── Globals ──────────────────────────────────────────────────────────────────
-let metricsChart = null;
-let threeScene = null, threeCamera = null, threeRenderer = null, threeControls = null;
-let graphGroup = null;
-let is3DReady = false;
+<main id="tab-lab" class="layout" hidden>
+  <form id="lab-form" novalidate>
+    <p class="hint wide">Model samej kanalizacji auksyny: jak z równomiernego przepływu hormonu powstają wiązki przewodzące. Czas, długości i stężenia są w jednostkach modelu, nie w sekundach ani mg/l.</p>
+    <fieldset>
+      <legend>Symulacja</legend>
+      <label class="wide">Rodzaj <select id="lab-mode"><option value="run">Stały kształt rośliny</option><option value="grow">Rosnąca roślina</option></select></label>
+      <label class="wide" data-lab="run">Kształt <select id="lab-preset"></select></label>
+      <label class="wide">Sprzężenie zwrotne <select id="lab-feedback"></select></label>
+      <label>α (wzmacnianie) <input type="number" name="alpha" value="2" step="0.1"></label>
+      <label>β (zanik) <input type="number" name="beta" value="0.5" step="0.1"></label>
+      <label>K sprzężenia <input type="number" name="feedback_k" value="0.3" step="0.05"></label>
+      <label>Krok czasu dt <input type="number" name="dt" value="0.01" step="0.005"></label>
+      <label>Czas całkowity <input type="number" name="total_time" value="30" step="5"></label>
+      <label>Ziarno losowe <input type="number" name="seed" value="42" step="1"></label>
+    </fieldset>
+    <fieldset data-lab="grow">
+      <legend>Wzrost</legend>
+      <label>Odstęp wzrostu <input type="number" name="growth_interval" value="1.5" step="0.5"></label>
+      <label>Przyrost długości <input type="number" name="extension_length" value="1.2" step="0.1"></label>
+      <label>Rozgałęzienie co n kroków <input type="number" name="branch_interval" value="4" step="1" min="0"></label>
+      <label>Kąt rozgałęzienia, ° <input type="number" name="branch_angle_deg" value="45" step="5"></label>
+      <label>Owoc co n kroków (0 = brak) <input type="number" name="fruit_interval" value="0" step="1" min="0"></label>
+      <label>Wpływ grawitacji na PIN <input type="number" name="gravitropic_pin" value="0.3" step="0.1"></label>
+      <label>Grawiczułość β <input type="number" name="graviceptive" value="3" step="0.5"></label>
+      <label>Propriocepcja γ <input type="number" name="proprioceptive" value="3" step="0.5"></label>
+    </fieldset>
+    <fieldset data-lab="grow">
+      <legend>Zasobność podłoża (jednostki względne)</legend>
+      <label>N <input type="number" name="soil_n" value="5" step="0.5" min="0"></label>
+      <label>P <input type="number" name="soil_p" value="2" step="0.5" min="0"></label>
+      <label>K <input type="number" name="soil_k" value="3" step="0.5" min="0"></label>
+      <label>Ca <input type="number" name="soil_ca" value="2" step="0.5" min="0"></label>
+    </fieldset>
+    <div class="actions"><button type="submit" class="primary" id="lab-run">Uruchom</button></div>
+    <p class="error" id="lab-error" role="alert"></p>
+  </form>
+  <section>
+    <div class="panel" id="lab-results" hidden>
+      <dl class="stats" id="lab-stats"></dl>
+      <div id="lab-view" class="view"></div>
+      <p class="hint">Grubość połączenia to siła transportu auksyny. Kolor węzła: <b class="dot stem"></b>pęd <b class="dot leaf"></b>liść <b class="dot tip"></b>stożek wzrostu <b class="dot fruit"></b>owoc <b class="dot root"></b>korzeń; szary oznacza stres pokarmowy.</p>
+      <div id="lab-charts" class="charts"></div>
+    </div>
+    <p class="empty" id="lab-empty">Ustaw parametry i uruchom symulację.</p>
+  </section>
+</main>
 
-// ── Load presets from API (non-blocking, fallback to defaults) ───────────────
-async function loadDropdowns() {
-  try {
-    const res = await fetch('/api/presets');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.presets && data.presets.length) {
-        const sPreset = document.getElementById('s-preset');
-        sPreset.innerHTML = data.presets.map(p => {
-          const sel = p.id === 'apical-bud' ? ' selected' : '';
-          return `<option value="${p.id}"${sel}>${p.label}</option>`;
-        }).join('');
-      }
-      if (data.feedback_types && data.feedback_types.length) {
-        const fbTypes = data.feedback_types.map(t => {
-          const sel = t.id === 'quadratic' ? ' selected' : '';
-          return `<option value="${t.id}"${sel}>${t.label}</option>`;
-        }).join('');
-        document.getElementById('s-feedback').innerHTML = fbTypes;
-        document.getElementById('g-feedback').innerHTML = fbTypes;
-      }
-    }
-  } catch (_) { /* keep HTML defaults */ }
-}
-loadDropdowns();
-
-// ── Tab switching ────────────────────────────────────────────────────────────
-function switchTab(name) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-  document.querySelectorAll('.tab-content').forEach(t => t.classList.remove('active'));
-  document.querySelector(`.tab[data-tab="${name}"]`).classList.add('active');
-  document.getElementById(`tab-${name}`).classList.add('active');
-  resizeChart();
-}
-
-// ── Get values ────────────────────────────────────────────────────────────────
-function getValues(prefix) {
-  const body = {
-    alpha: parseFloat(document.getElementById(prefix + '-alpha').value) || 2.0,
-    beta: parseFloat(document.getElementById(prefix + '-beta').value) || 0.5,
-    feedback_k: parseFloat(document.getElementById(prefix + '-feedback-k').value) || 0.3,
-    feedback_type: document.getElementById(prefix + '-feedback').value || 'quadratic',
-    dt: parseFloat(document.getElementById(prefix + '-dt').value) || 0.01,
-    total_time: parseFloat(document.getElementById(prefix + '-total-time').value) || 100,
-    seed: parseInt(document.getElementById(prefix + '-seed').value) || 42,
-  };
-  if (prefix === 'g') {
-    body.growth_interval = parseFloat(document.getElementById('g-growth-interval').value) || 1.5;
-    body.extension_length = parseFloat(document.getElementById('g-ext-length').value) || 1.2;
-    body.branch_interval = parseInt(document.getElementById('g-branch-interval').value) || 0;
-    body.branch_angle_deg = parseFloat(document.getElementById('g-branch-angle').value) || 45;
-    body.gravitropic_sensitivity_pin = parseFloat(document.getElementById('g-grav-pin').value) || 0;
-    body.gravitropic_sensitivity_growth = parseFloat(document.getElementById('g-grav-growth').value) || 0;
-    body.soil_n = parseFloat(document.getElementById('g-soil-n').value) || 5.0;
-    body.soil_p = parseFloat(document.getElementById('g-soil-p').value) || 2.0;
-    body.soil_k = parseFloat(document.getElementById('g-soil-k').value) || 3.0;
-    body.soil_ca = parseFloat(document.getElementById('g-soil-ca').value) || 2.0;
-    body.fruit_interval = parseInt(document.getElementById('g-fruit-interval').value) || 0;
-  } else {
-    body.preset = document.getElementById('s-preset').value || 'apical-bud';
-  }
-  return body;
-}
-
-// ── Run Static ────────────────────────────────────────────────────────────────
-async function runStatic() {
-  const btn = document.getElementById('s-run-btn');
-  const errEl = document.getElementById('s-error');
-  btn.disabled = true;
-  errEl.textContent = '';
-  try {
-    const body = getValues('s');
-    const resp = await fetch('/api/simulate/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-    const data = await resp.json();
-    if (data.error) { errEl.textContent = data.error; return; }
-    displayResults(data);
-  } catch (e) { errEl.textContent = 'Network error — is the server running?'; }
-  finally { btn.disabled = false; }
-}
-
-// ── Run Growth ────────────────────────────────────────────────────────────────
-async function runGrowth() {
-  const btn = document.getElementById('g-run-btn');
-  const errEl = document.getElementById('g-error');
-  btn.disabled = true;
-  errEl.textContent = '';
-  try {
-    const body = getValues('g');
-    const resp = await fetch('/api/simulate/grow', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-    const data = await resp.json();
-    if (data.error) { errEl.textContent = data.error; return; }
-    displayResults(data);
-  } catch (e) { errEl.textContent = 'Network error — is the server running?'; }
-  finally { btn.disabled = false; }
-}
-
-// ── Display Results ──────────────────────────────────────────────────────────
-function displayResults(data) {
-  updateStats(data);
-  updateChart(data.metrics);
-  renderGraph3D(data.graph);
-}
-
-function updateStats(data) {
-  document.getElementById('stat-nodes').textContent = data.final_n_nodes;
-  document.getElementById('stat-edges').textContent = data.final_n_edges;
-  document.getElementById('stat-canalized').textContent = data.canalized.length;
-  const ciEl = document.getElementById('stat-ci');
-  if (data.metrics.length > 0) {
-    const lastCi = data.metrics[data.metrics.length - 1].canalization_index;
-    ciEl.textContent = lastCi.toFixed(3);
-    ciEl.className = 'value' + (lastCi > 0.7 ? ' can' : ' no-can');
-  }
-}
-
-// ── Chart ─────────────────────────────────────────────────────────────────────
-function updateChart(metrics) {
-  const labels = metrics.map(m => m.time.toFixed(1));
-  const ciData = metrics.map(m => m.canalization_index);
-  const auxinData = metrics.map(m => m.total_auxin);
-  if (!metricsChart) {
-    const ctx = document.getElementById('metrics-chart').getContext('2d');
-    metricsChart = new Chart(ctx, {
-      type: 'line',
-      data: {
-        labels,
-        datasets: [
-          { label: 'Canalization Index', data: ciData, borderColor: '#2e7d32', backgroundColor: 'rgba(46,125,50,0.1)', yAxisID: 'y', tension: 0.3, pointRadius: 0, borderWidth: 2 },
-          { label: 'Total Auxin', data: auxinData, borderColor: '#1565c0', backgroundColor: 'rgba(21,101,192,0.1)', yAxisID: 'y1', tension: 0.3, pointRadius: 0, borderWidth: 2 },
-        ]
-      },
-      options: {
-        responsive: true, maintainAspectRatio: false,
-        interaction: { mode: 'index', intersect: false },
-        plugins: { legend: { position: 'top', labels: { boxWidth: 12, font: { size: 11 } } } },
-        scales: {
-          x: { title: { display: true, text: 'Time (s)', font: { size: 10 } }, ticks: { font: { size: 10 } } },
-          y: { title: { display: true, text: 'Canalization', font: { size: 10 } }, min: 0, max: 1, ticks: { font: { size: 10 } } },
-          y1: { position: 'right', title: { display: true, text: 'Total Auxin', font: { size: 10 } }, min: 0, grid: { drawOnChartArea: false }, ticks: { font: { size: 10 } } },
-        }
-      }
-    });
-  } else {
-    metricsChart.data.labels = labels;
-    metricsChart.data.datasets[0].data = ciData;
-    metricsChart.data.datasets[1].data = auxinData;
-    metricsChart.update('none');
-  }
-}
-
-function resizeChart() {
-  if (metricsChart) { metricsChart.resize(); }
-}
-
-// ── 3D Graph Rendering (three.js) ─────────────────────────────────────────────
-function initThree() {
-  const container = document.getElementById('graph-container');
-  const w = container.clientWidth;
-  const h = 500;
-
-  threeScene = new THREE.Scene();
-  threeScene.background = new THREE.Color(0x0a0a1a);
-
-  threeCamera = new THREE.PerspectiveCamera(45, w / h, 0.1, 1000);
-  threeCamera.position.set(8, 6, 8);
-  threeCamera.lookAt(0, 2, 0);
-
-  threeRenderer = new THREE.WebGLRenderer({ antialias: true });
-  threeRenderer.setSize(w, h);
-  threeRenderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-  container.appendChild(threeRenderer.domElement);
-
-  threeControls = new THREE.OrbitControls(threeCamera, threeRenderer.domElement);
-  threeControls.target.set(0, 2, 0);
-  threeControls.enableDamping = true;
-  threeControls.dampingFactor = 0.1;
-  threeControls.update();
-
-  // Lights
-  const ambient = new THREE.AmbientLight(0x404060, 0.6);
-  threeScene.add(ambient);
-  const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
-  dirLight.position.set(5, 10, 7);
-  threeScene.add(dirLight);
-  const dirLight2 = new THREE.DirectionalLight(0x8888ff, 0.3);
-  dirLight2.position.set(-3, 5, -5);
-  threeScene.add(dirLight2);
-
-  // Grid
-  const gridHelper = new THREE.GridHelper(20, 20, 0x444466, 0x333355);
-  gridHelper.position.y = -0.1;
-  threeScene.add(gridHelper);
-
-  // Axes
-  const axesHelper = new THREE.AxesHelper(3);
-  threeScene.add(axesHelper);
-
-  container.querySelector('#graph-info')?.remove();
-  is3DReady = true;
-  animateThree();
-  window.addEventListener('resize', onResize);
-}
-
-function animateThree() {
-  if (!threeRenderer) return;
-  requestAnimationFrame(animateThree);
-  threeControls.update();
-  threeRenderer.render(threeScene, threeCamera);
-}
-
-function onResize() {
-  if (!threeRenderer) return;
-  const container = document.getElementById('graph-container');
-  const w = container.clientWidth;
-  threeRenderer.setSize(w, 500);
-  threeCamera.aspect = w / 500;
-  threeCamera.updateProjectionMatrix();
-}
-
-function renderGraph3D(graph) {
-  if (!is3DReady) { initThree(); }
-
-  // Remove previous graph group
-  if (graphGroup) { threeScene.remove(graphGroup); graphGroup = null; }
-  graphGroup = new THREE.Group();
-
-  if (!graph || !graph.nodes || graph.nodes.length === 0) return;
-
-  // Compute center and bounds
-  let cx = 0, cy = 0, cz = 0;
-  for (const n of graph.nodes) { cx += n.pos[0]; cy += n.pos[2]; cz += n.pos[1]; }
-  const nn = graph.nodes.length;
-  cx /= nn; cy /= nn; cz /= nn;
-  threeControls.target.set(cx, cy, cz);
-
-  let maxExtent = 0;
-  for (const n of graph.nodes) {
-    const d = Math.max(Math.abs(n.pos[0] - cx), Math.abs(n.pos[2] - cy), Math.abs(n.pos[1] - cz));
-    if (d > maxExtent) maxExtent = d;
-  }
-  const camDist = Math.max(maxExtent * 2.5, 5);
-
-  // Find auxin range for color mapping
-  let minAuxin = Infinity, maxAuxin = -Infinity;
-  for (const n of graph.nodes) {
-    if (n.auxin < minAuxin) minAuxin = n.auxin;
-    if (n.auxin > maxAuxin) maxAuxin = n.auxin;
-  }
-  const auxinRange = maxAuxin - minAuxin || 1;
-
-  // Tissue visual properties
-  // Tissue visual properties
-  const baseSizes = { Meristem: 0.32, Internode: 0.24, LeafPrimordium: 0.22, Root: 0.22, Vascular: 0.24, Fruit: 0.30 };
-  const tissueColors = { Meristem: 0xffaa00, Internode: 0x4488ff, LeafPrimordium: 0x44cc44, Root: 0x886644, Vascular: 0xff4488, Fruit: 0xdd2222 };
-
-  // Nodes — color blended with stress factor
-  for (const node of graph.nodes) {
-    const t = auxinRange > 0 ? (node.auxin - minAuxin) / auxinRange : 0.5;
-    const baseColor = tissueColors[node.tissue_type] !== undefined ? tissueColors[node.tissue_type] : 0xffffff;
-    const baseSize = baseSizes[node.tissue_type] || 0.24;
-    const brightness = 0.75 + 0.45 * t;
-
-    // Blend tissue color toward red based on stress (stress_factor = 1 = healthy, 0 = stressed)
-    const sf = node.stress_factor !== undefined ? node.stress_factor : 1.0;
-    const healthy = new THREE.Color(baseColor).multiplyScalar(brightness);
-    const stressed = new THREE.Color(0xff2222);
-    const color = healthy.clone().lerp(stressed, 1.0 - sf);
-    const emissive = new THREE.Color().setHSL(0.3 - 0.3 * t, 0.9, 0.25);
-
-    const sphere = new THREE.Mesh(
-      new THREE.SphereGeometry(baseSize, 16, 16),
-      new THREE.MeshStandardMaterial({ color, emissive, emissiveIntensity: 0.3, roughness: 0.3, metalness: 0.1 })
-    );
-    sphere.position.set(node.pos[0], node.pos[2], node.pos[1]);
-    graphGroup.add(sphere);
-
-    // Label sprite for meristems only
-    if (node.tissue_type === 'Meristem') {
-      const canvas = document.createElement('canvas');
-      canvas.width = 128; canvas.height = 64;
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(0, 0, 128, 64);
-      ctx.fillStyle = '#fff'; ctx.font = '20px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText(node.label, 64, 32);
-      const texture = new THREE.CanvasTexture(canvas);
-      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false }));
-      sprite.position.set(node.pos[0], node.pos[2] + baseSize + 0.3, node.pos[1]);
-      sprite.scale.set(0.8, 0.4, 1);
-      graphGroup.add(sprite);
-    }
-  }
-
-  // Edges — filtered by strength threshold, rendered as 3D cylinders
-  let maxStrength = 0.001;
-  for (const edge of graph.edges) { if (edge.strength > maxStrength) maxStrength = edge.strength; }
-  const threshold = maxStrength * 0.03;
-  const rMin = 0.008, rMax = 0.14;
-
-  for (const edge of graph.edges) {
-    if (edge.strength < threshold) continue;
-    const srcNode = graph.nodes.find(n => n.id === edge.source);
-    const tgtNode = graph.nodes.find(n => n.id === edge.target);
-    if (!srcNode || !tgtNode) continue;
-    const p1 = new THREE.Vector3(srcNode.pos[0], srcNode.pos[2], srcNode.pos[1]);
-    const p2 = new THREE.Vector3(tgtNode.pos[0], tgtNode.pos[2], tgtNode.pos[1]);
-    const t = edge.strength / maxStrength;
-    const radius = rMin + t * (rMax - rMin);
-    const color = new THREE.Color().setHSL(0.6 - 0.5 * t, 0.9, 0.5);
-    const opacity = 0.4 + 0.6 * t;
-    const dir = new THREE.Vector3().subVectors(p2, p1);
-    const len = dir.length();
-    if (len < 0.001) continue;
-    const mid = new THREE.Vector3().addVectors(p1, p2).multiplyScalar(0.5);
-    const cyl = new THREE.Mesh(
-      new THREE.CylinderGeometry(radius, radius, len, 6, 1),
-      new THREE.MeshStandardMaterial({ color, transparent: true, opacity, roughness: 0.4, metalness: 0.05 })
-    );
-    cyl.position.copy(mid);
-    cyl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
-    graphGroup.add(cyl);
-  }
-
-  threeScene.add(graphGroup);
-
-  threeCamera.position.set(cx, cy + camDist, cz + camDist);
-  threeCamera.lookAt(cx, cy, cz);
-  threeControls.update();
-}
-
-// ── Init chart ────────────────────────────────────────────────────────────────
-document.addEventListener('DOMContentLoaded', () => {
-  const ctx = document.getElementById('metrics-chart').getContext('2d');
-  metricsChart = new Chart(ctx, {
-    type: 'line',
-    data: { labels: [], datasets: [
-      { label: 'Canalization Index', data: [], borderColor: '#2e7d32', backgroundColor: 'rgba(46,125,50,0.1)', yAxisID: 'y', tension: 0.3, pointRadius: 0, borderWidth: 2 },
-      { label: 'Total Auxin', data: [], borderColor: '#1565c0', backgroundColor: 'rgba(21,101,192,0.1)', yAxisID: 'y1', tension: 0.3, pointRadius: 0, borderWidth: 2 },
-    ]},
-    options: {
-      responsive: true, maintainAspectRatio: false,
-      interaction: { mode: 'index', intersect: false },
-      plugins: { legend: { position: 'top', labels: { boxWidth: 12, font: { size: 11 } } } },
-      scales: {
-        x: { title: { display: true, text: 'Time (s)', font: { size: 10 } }, ticks: { font: { size: 10 } } },
-        y: { title: { display: true, text: 'Canalization', font: { size: 10 } }, min: 0, max: 1, ticks: { font: { size: 10 } } },
-        y1: { position: 'right', title: { display: true, text: 'Total Auxin', font: { size: 10 } }, min: 0, grid: { drawOnChartArea: false }, ticks: { font: { size: 10 } } },
-      }
-    }
-  });
-});
-</script>
+<script src="vendor/three.min.js"></script>
+<script src="vendor/OrbitControls.js"></script>
+<script src="charts.js"></script>
+<script src="leaf.js"></script>
+<script src="viewer.js"></script>
+<script src="roots.js"></script>
+<script src="app.js"></script>
 </body>
 </html>
