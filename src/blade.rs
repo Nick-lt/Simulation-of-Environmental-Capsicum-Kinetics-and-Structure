@@ -253,7 +253,8 @@ pub struct Trait {
     /// Uptake from the sap relative to that of water. Above 1 the sap runs out of the
     /// solute on its way, below 1 it grows more concentrated.
     pub affinity: f64,
-    /// Preference of the vein sheath when the solute leaves a vein (1 = like water)
+    /// Preference for leaving the vein (1 = like water): below 1 the vein sheath holds the
+    /// solute back, above 1 the walls along the vein withdraw it from the sap
     pub unloading: f64,
     /// Cell-to-cell diffusivity (m²/s): free diffusion × 0.05 for cytoplasm and
     /// plasmodesmata × the share of the element that is dissolved
@@ -270,7 +271,9 @@ pub const TRAITS: [Trait; 7] = [
     t(1.0, 1.0, 1.5e-11),
     t(1.5, 1.0, 2.4e-11),
     t(1.5, 1.5, 9.0e-11),
-    t(1.2, 1.0, 0.0),
+    // Ca exchanges with the fixed charges of the vessel walls: the sap loses it on its way
+    // along the veins, and the tissue at their ends gets the least
+    t(1.5, 2.5, 0.0),
     t(3.0, 1.0, 0.3e-11),
     t(4.0, 1.0, 0.05e-11),
     t(0.6, 0.6, 5.0e-11),
@@ -282,9 +285,10 @@ const FULL: f64 = 1.4;
 /// Share of the evaporating water whose solutes stay in the walls whatever the demand
 const RESIDUE: f64 = 0.1;
 
-/// Ca of growing tissue (mg/g) below which walls and membranes fail, and at which
-/// all cells die
-const WALL_CA: (f64, f64) = (5.0, 1.2);
+/// Ca of growing tissue (mg/g) below which walls and membranes start to fail, and at which
+/// all cells die. In enclosed lettuce leaves necrosis began at about 0.4 (Barta & Tibbitts
+/// 2000).
+const WALL_CA: (f64, f64) = (1.3, 0.3);
 
 /// Fresh leaf: g water per g dry matter, and the share of it outside the cells
 const LEAF_WATER: f64 = 5.5;
@@ -536,7 +540,7 @@ impl Case {
                     d.phloem = [4.3, 0.45, 4.5, 0.0, 0.7, 0.0];
                     d.sap[CA] = 0.9;
                     d.sap[FE] = 0.02;
-                    d.sap[i] = if i == CA { 0.2 } else { 0.0025 };
+                    d.sap[i] = if i == CA { 0.06 } else { 0.0025 };
                 }
             }
             Case::Lack(i) => {
@@ -565,7 +569,11 @@ impl Case {
     }
 
     fn leaf_with(self, days: u32, traits: &[Trait; 7]) -> Leaf {
-        let mut leaf = Leaf::new(YOUNG);
+        let mut bud = YOUNG;
+        if self == Case::Lack(CA) {
+            bud[CA] = 2.5;
+        }
+        let mut leaf = Leaf::new(bud);
         (1..=days).for_each(|day| leaf.step_with(&self.leaf_day(day), traits));
         leaf
     }
@@ -707,6 +715,12 @@ mod tests {
         // Salt: scorched margin, sound centre
         let salt = dead(&Case::Salt.leaf(30));
         assert!(margin_contrast(&salt) > 0.5);
+        // Ca: young leaves die back from tip and margin. In lettuce the tip held 0.3 mg/g
+        // when the whole tissue held 0.7 (Barta & Tibbitts 2000).
+        let ca = Case::Lack(CA).leaf(25);
+        let tip = mean(&ca.content[CA], |i| blade().position[i][0] > 0.85) / ca.mean(CA);
+        assert!((0.3..0.6).contains(&tip), "{tip}");
+        assert!(margin_contrast(&dead(&ca)) > 0.3, "{}", margin_contrast(&dead(&ca)));
         // K: necrosis towards the tip and between the veins, the base survives
         let k = dead(&Case::Lack(K).leaf(35));
         let along = |lo: f64, hi: f64| mean(&k, |i| (lo..hi).contains(&blade().position[i][0]));
@@ -720,6 +734,11 @@ mod tests {
         mobile[FE].spread = 100.0 * TRAITS[K].spread;
         let fe = |traits| vein_contrast(&Case::Lack(FE).leaf_with(35, traits).chlorophyll);
         assert!(fe(&mobile) < 0.3 * fe(&TRAITS), "{} {}", fe(&mobile), fe(&TRAITS));
+        // Ca carried like water, without exchange on the vessel walls: the margin gets its share
+        let mut free = TRAITS;
+        free[CA] = t(1.0, 1.0, 0.0);
+        let ca = |traits| -margin_contrast(&Case::Lack(CA).leaf_with(25, traits).content[CA]);
+        assert!(ca(&free) < 0.2 * ca(&TRAITS), "{} {}", ca(&free), ca(&TRAITS));
         // Salt taken up along with the water: no accumulation at the ends of the stream
         let mut absorbed = TRAITS;
         absorbed[SALT] = t(1.0, 1.0, 0.0);

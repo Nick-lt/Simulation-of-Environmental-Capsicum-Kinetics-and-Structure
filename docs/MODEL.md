@@ -119,7 +119,9 @@ miękisz. Kolejność obliczeń każdego dnia:
    średnio ok. połowy).
 2. **Składniki z wodą.** Węzeł pobiera część tego, co obok niego przepływa, reszta płynie dalej.
    Jeśli tkanka bierze składnik szybciej niż wodę (Fe, Mg), sok ubożeje i pola między nerwami
-   dostają mniej. Jeśli wolniej (sól), sok się zagęszcza i odkłada się na końcu drogi.
+   dostają mniej. Jeśli wolniej (sól), sok się zagęszcza i odkłada się na końcu drogi. Wapń
+   dodatkowo wiąże się z ładunkami ścian naczyń, jak na wymieniaczu jonowym, więc sok traci go
+   wzdłuż nerwów i najmniej dociera do czubka i brzegu.
 3. **Łyko i wzrost.** Eksport proporcjonalny do lokalnej zawartości ponad minimum, wzrost
    rozcieńcza zawartość.
 4. **Dyfuzja** między komórkami: szybka dla K, wolniejsza dla N i P, słaba dla Mg, śladowa dla
@@ -142,17 +144,19 @@ miękisz. Kolejność obliczeń każdego dnia:
 | K | żółknięcie, potem martwica od czubka i między nerwami w stronę brzegu | częściowa: w naturze mocniej trzyma się samego brzegu, a tu przy silnym niedoborze obejmuje też liście w środku korony |
 | przesuszenie | czubek i pola między nerwami | dobra |
 | P | równomiernie ciemny i fioletowy | częściowa: w naturze fiolet jest mocniejszy przy nerwach i od spodu |
-| Ca | obumieranie między nerwami młodych liści | słaba: w naturze pierwszy zamiera brzeg, a liść się skręca |
+| Ca | martwica od czubka i brzegu młodych liści, zielony środek | dobra; skręcanie liścia jest nadal z reguły |
 
 Test `patterns_vanish_with_their_mechanism` sprawdza, że to skutek transportu: gdy żelazo może
-swobodnie dyfundować, znika zielona siatka, a gdy sól jest pobierana jak woda, znika
-przypalony brzeg.
+swobodnie dyfundować, znika zielona siatka. Gdy sól jest pobierana jak woda, znika przypalony
+brzeg, a gdy wapń nie wiąże się ze ścianami naczyń, brzeg młodego liścia dostaje go tyle co środek.
 
 ### Co jest zmierzone, a co dobrane
 
 - **Z literatury:** gromadzenie się soli na końcach strumienia transpiracji, udział nerwów w
   oporze, przewodność liścia rzędu 10 mmol/m²/s/MPa, grubość warstwy granicznej, wycofywanie
-  N, P, K, Mg i brak wycofywania Ca, Fe.
+  N, P, K, Mg i brak wycofywania Ca, Fe, wiązanie Ca w ścianach naczyń. Próg martwicy z braku Ca
+  (początek przy 1,3 mg/g, śmierć przy 0,3) oparto na sałacie: martwica zaczynała się przy ok.
+  0,4 mg/g, a czubek miał 0,3, gdy cała tkanka miała 0,7.
 - **Dobrane:** pobieranie względem wody i preferencja pochwy nerwu (`TRAITS`), współczynniki
   dyfuzji (rząd wielkości ze swobodnej dyfuzji × opór plazmodesm), udział składników idących
   prosto do miejsc wzrostu (`DIRECT`), progi turgoru i tempo obumierania. Dla papryki nie
@@ -196,6 +200,7 @@ policz okresy osobno.
 - Zakwaszanie przez nawozy: [Kansas State MF1065](https://bookstore.ksre.ksu.edu/pubs/MF1065.pdf)
 - Chelaty żelaza: [HortScience 60(3)](https://journals.ashs.org/view/journals/hortsci/60/3/article-p404.xml)
 - Sól i inne substancje na końcach strumienia wody w liściu: [Canny](https://pubmed.ncbi.nlm.nih.gov/33874453/), [J. Exp. Bot. 62:2233](https://academic.oup.com/jxb/article/62/7/2233/583334), [bor w bananie](https://pubmed.ncbi.nlm.nih.gov/22765264/)
+- Wapń: [Barta i Tibbitts 2000](https://www.sciencegate.app/document/10.21273/jashs.125.3.294), [wymiana jonowa w naczyniach](https://pmc.ncbi.nlm.nih.gov/articles/PMC543171), [objawy u papryki, Yara](https://www.yara.co.uk/crop-nutrition/sweet-pepper/nutrient-deficiencies-pepper/calcium-deficiency-pepper/), [TNAU](https://agritech.tnau.ac.in/agriculture/plant_nutri/chillies_calcium.html)
 - Opór wodny liścia: [PMC4528767](https://pmc.ncbi.nlm.nih.gov/articles/PMC4528767), [PMC5291720](https://pmc.ncbi.nlm.nih.gov/articles/PMC5291720), [Scoffoni i Sack 2017](https://sites.lifesci.ucla.edu/eeb-sacklab/wp-content/uploads/sites/71/2017/12/ScoffoniSack_2017_JXB.pdf)
 - Hipoteza Oertliego: [ryż, za](https://core.ac.uk/works/4079964), [kukurydza i bawełna, przeciw](https://agris.fao.org/search/en/records/65e01db763b8185d9cb168c1)
 - Żelazo w liściu: [PMC3895801](https://pmc.ncbi.nlm.nih.gov/articles/PMC3895801), [Frontiers 2014](https://www.frontiersin.org/articles/10.3389/fpls.2014.00002/full)
