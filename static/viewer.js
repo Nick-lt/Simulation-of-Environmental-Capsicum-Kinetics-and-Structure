@@ -31,6 +31,14 @@ class Viewer {
     this.controls.addEventListener('change', () => this.render());
     new ResizeObserver(() => this.resize()).observe(container);
     this.renderer.domElement.addEventListener('pointermove', e => this.hover(e));
+    let down = null;
+    this.renderer.domElement.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; });
+    this.renderer.domElement.addEventListener('pointerup', e => {
+      // A click, not the end of a rotation
+      if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) return;
+      const organ = this.pick(e)?.object.userData.organ;
+      if (organ !== undefined) this.onSelect?.(organ);
+    });
     this.renderer.domElement.addEventListener('pointerleave', () => { this.tip.hidden = true; });
   }
 
@@ -45,12 +53,16 @@ class Viewer {
 
   render() { this.renderer.render(this.scene, this.camera); }
 
-  hover(e) {
-    if (!this.group) return;
+  pick(e) {
+    if (!this.group) return undefined;
     const r = this.renderer.domElement.getBoundingClientRect();
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, 1 - (e.clientY - r.top) / r.height * 2), this.camera);
-    const hit = ray.intersectObjects(this.group.children).find(h => h.object.userData.label);
+    return ray.intersectObjects(this.group.children).find(h => h.object.userData.label);
+  }
+
+  hover(e) {
+    const hit = this.pick(e), r = this.renderer.domElement.getBoundingClientRect();
     this.tip.hidden = !hit;
     if (!hit) return;
     this.tip.textContent = hit.object.userData.label;
@@ -105,33 +117,50 @@ function connections(graph) {
   return [...links.values()];
 }
 
-/** Leaf blade: pointed ellipse, folded slightly along the midrib */
-function leafGeometry(length) {
-  const n = 10, pos = [], idx = [];
-  for (let i = 0; i <= n; i++) {
-    const t = i / n, w = 0.27 * length * Math.sin(Math.PI * Math.pow(t, 0.8)), sag = -0.18 * length * t * t;
-    pos.push(-w, sag + w * 0.25, t * length, 0, sag, t * length, w, sag + w * 0.25, t * length);
-  }
-  for (let i = 0; i < n; i++) {
-    const a = i * 3;
-    idx.push(a, a + 3, a + 1, a + 1, a + 3, a + 4, a + 1, a + 4, a + 2, a + 2, a + 4, a + 5);
+/** Leaf blade, folded along the midrib; wilting makes it sag, lack of Ca distorts it */
+function leafGeometry(length, damage, seed) {
+  const n = 16, m = 8, pos = [], uv = [], idx = [];
+  const deform = damage.young_leaves_deformed || 0, wilt = Math.max(damage.wilting || 0, damage.wilting_wet_soil || 0);
+  const curl = Math.max(damage.old_leaf_edges_burnt || 0, damage.leaf_tip_burn_salt_crust || 0);
+  for (let i = 0; i <= n; i++) for (let j = 0; j <= m; j++) {
+    const t = i / n, s = j / m * 2 - 1, w = halfWidth(t) * (1 - 0.35 * deform);
+    const y = -(0.18 + 0.5 * wilt) * t * t + 0.25 * w * Math.abs(s) * (1 - wilt)
+      - 0.1 * curl * s * s * t + deform * 0.12 * (noise(t * 6, s * 3 + 9, seed) - 0.5) - 0.25 * deform * Math.pow(t, 4);
+    pos.push(s * w * length + deform * 0.05 * length * Math.sin(t * 7), y * length, t * length * (1 - 0.15 * deform));
+    uv.push(j / m, t);
+    if (i < n && j < m) {
+      const a = i * (m + 1) + j;
+      idx.push(a, a + m + 1, a + 1, a + 1, a + m + 1, a + m + 2);
+    }
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
   g.setIndex(idx);
   g.computeVertexNormals();
   return g;
 }
 
-// What a fully developed symptom does to leaf colour
-const SYMPTOM_COLOUR = {
-  old_leaves_yellow: 0xe3cf3a, old_leaves_interveinal: 0xd8d05a, old_leaf_edges_burnt: 0xa87a35,
-  young_leaves_interveinal: 0xf0ea7a, young_leaves_deformed: 0x9a7b45, purple_leaves: 0x7a3f86,
-  leaf_tip_burn_salt_crust: 0xb98a4a, wilting: 0x9aa06a, wilting_wet_soil: 0x9aa06a,
-};
+// Leaves with nearly the same damage share a texture
+const textures = new Map();
+
+function organTexture(kind, damage, seed) {
+  const key = `${kind}${seed}${Object.entries(damage).map(([k, v]) => k + Math.round(v * 20))}`;
+  if (!textures.has(key)) {
+    const canvas = kind === 'leaf'
+      ? paint(64, 128, (x, y) => leafColour(1 - y, x * 2 - 1, damage, seed))
+      : paint(64, 64, (x, y) => fruitColour(y, x * 2 * Math.PI, damage, seed));
+    textures.set(key, new THREE.CanvasTexture(canvas));
+  }
+  return textures.get(key);
+}
+
+/** Variant of the random pattern, so that neighbours differ */
+const seedOf = index => index % 4 + 1;
 
 /** Plant of the diagnosis tab; lengths are centimetres */
 function cropModel(snapshot, mode, symptomLabels) {
+  if (textures.size > 300) { textures.forEach(t => t.dispose()); textures.clear(); }
   const g = new THREE.Group();
   const { nodes, edges } = snapshot.graph, organs = snapshot.organs;
   const auxins = nodes.map(n => n.auxin), aMax = Math.max(...auxins), aMin = Math.min(...auxins);
@@ -162,25 +191,25 @@ function cropModel(snapshot, mode, symptomLabels) {
     const o = organs[i], p = vec(n.pos);
     let mesh;
     if (n.tissue_type === 'LeafPrimordium') {
-      const color = mode === 'auxin' ? byAuxin(i)
-        : new THREE.Color(0x2f8f3f).lerp(new THREE.Color(SYMPTOM_COLOUR[o.symptom] ?? 0x2f8f3f), Math.min(1, 1.2 * (1 - o.health)));
-      mesh = new THREE.Mesh(leafGeometry(o.size_cm), matte(color, { side: THREE.DoubleSide }));
+      const damage = damageMap(o), seed = seedOf(i);
+      const skin = mode === 'auxin' ? matte(byAuxin(i)) : matte(0xffffff, { map: organTexture('leaf', damage, seed) });
+      skin.side = THREE.DoubleSide;
+      mesh = new THREE.Mesh(leafGeometry(o.size_cm, damage, seed), skin);
       const from = vec(nodes[parent.get(i)].pos);
       mesh.position.copy(from).lerp(p, 0.4);
       mesh.lookAt(mesh.position.clone().add(p.clone().sub(from)));
     } else if (n.tissue_type === 'Fruit') {
-      const blunt = o.width_cm > 0.6 * o.size_cm, w = o.width_cm / 2;
-      mesh = new THREE.Mesh(new THREE.CylinderGeometry(w, w * (blunt ? 0.7 : 0.25), o.size_cm, 14), matte(mode === 'auxin' ? byAuxin(i) : 0xcf2a1e, { roughness: 0.35 }));
+      const blunt = o.width_cm > 0.6 * o.size_cm, outline = [];
+      // From the blossom end up, so that texture v = 0 is the bottom
+      for (let k = 0; k <= 16; k++) outline.push(new THREE.Vector2(fruitProfile(1 - k / 16, blunt) * o.width_cm / 2, (k / 16 - 0.5) * o.size_cm));
+      const skin = mode === 'auxin' ? matte(byAuxin(i)) : matte(0xffffff, { map: organTexture('fruit', damageMap(o), seedOf(i)), roughness: 0.35 });
+      mesh = new THREE.Mesh(new THREE.LatheGeometry(outline, 20), skin);
       mesh.position.copy(p);
-      if (o.symptom && mode === 'health') {
-        const spot = sphere(p.clone().add(new THREE.Vector3(0, -o.size_cm * 0.45, 0)), w * (blunt ? 0.75 : 0.6), 0x2a1c14);
-        spot.userData.label = `${n.label}: ${symptomLabels[o.symptom]}`;
-        g.add(spot);
-      }
     } else if (n.tissue_type === 'Meristem') {
       mesh = sphere(p, 0.35, mode === 'auxin' ? byAuxin(i) : 0x9fce5a);
     } else return;
-    const state = mode === 'auxin' ? `auksyna ${fmt(n.auxin, 2)}` : o.symptom ? symptomLabels[o.symptom] : n.tissue_type === 'Meristem' ? '' : 'bez objawów';
+    const state = mode === 'auxin' ? `auksyna ${fmt(n.auxin, 2)}` : o.symptom ? o.damage.map(d => symptomLabels[d.symptom]).join('; ') : n.tissue_type === 'Meristem' ? '' : 'bez objawów';
+    mesh.userData.organ = i;
     mesh.userData.label = state ? `${n.label}: ${state}` : n.label;
     g.add(mesh);
   });

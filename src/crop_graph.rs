@@ -15,12 +15,22 @@ use crate::stress::{update_stress_factors, StressThresholds};
 use petgraph::graph::NodeIndex;
 use serde::Serialize;
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Damage {
+    pub symptom: Symptom,
+    /// 0 (none) to 1 (fully developed)
+    pub strength: f64,
+}
+
 /// Appearance of one organ, aligned with the node of the same index
 #[derive(Debug, Clone, Serialize)]
 pub struct OrganView {
     /// 1 = healthy, 0 = heavily damaged
     pub health: f64,
+    /// Strongest symptom
     pub symptom: Option<Symptom>,
+    /// All visible symptoms, strongest first; several deficiencies may overlap
+    pub damage: Vec<Damage>,
     /// Leaf or fruit length (cm), 0 for other organs
     pub size_cm: f64,
     /// Fruit width (cm), 0 for other organs
@@ -58,12 +68,12 @@ pub fn build(c: &Cultivation, days: &[Day], ber_share: f64) -> (PlantGraph, Vec<
 
     // Roots
     let depth = (c.medium.volume_l.cbrt() * 9.0).min(4.0 + day.vegetative_g * 0.4);
-    let collar = b.organ("szyjka", TissueType::Root, [0.0, 0.0, 0.0], 1.0, None, 0.0);
+    let collar = b.organ("szyjka", TissueType::Root, [0.0, 0.0, 0.0], 1.0, vec![], 0.0);
     for i in 0..5 {
         let a = i as f64 * GOLDEN_ANGLE;
         let r = if i == 0 { 0.0 } else { depth * 0.6 };
-        let mid = b.organ("korzeń", TissueType::Root, [r * 0.4 * a.cos(), r * 0.4 * a.sin(), -depth * 0.5], day.root_factor, None, 0.0);
-        let tip = b.organ("korzeń", TissueType::Root, [r * a.cos(), r * a.sin(), -depth], day.root_factor, None, 0.0);
+        let mid = b.organ("korzeń", TissueType::Root, [r * 0.4 * a.cos(), r * 0.4 * a.sin(), -depth * 0.5], day.root_factor, vec![], 0.0);
+        let tip = b.organ("korzeń", TissueType::Root, [r * a.cos(), r * a.sin(), -depth], day.root_factor, vec![], 0.0);
         b.link(collar, mid);
         b.link(mid, tip);
     }
@@ -80,12 +90,12 @@ pub fn build(c: &Cultivation, days: &[Day], ber_share: f64) -> (PlantGraph, Vec<
         let area = day.leaf_area_m2 * (rank + 1) as f64 / leaves as f64;
         let formed = days.iter().position(|d| d.leaf_area_m2 >= area).unwrap_or(days.len() - 1);
         let expanded = &days[(formed + EXPANSION_DAYS).min(days.len() - 1)];
-        let node = b.organ("węzeł", TissueType::Internode, [0, 1, 2].map(|k| p[k] + dir[k] * len), 1.0, None, 0.0);
+        let node = b.organ("węzeł", TissueType::Internode, [0, 1, 2].map(|k| p[k] + dir[k] * len), 1.0, vec![], 0.0);
         b.g.graph[node].branch_order = order;
         b.link(node, below);
 
         let azimuth = rank as f64 * GOLDEN_ANGLE;
-        let (health, symptom) = leaf_health(day, expanded, shape(rank));
+        let damage = leaf_damage(day, expanded, shape(rank));
         let droop = -0.6 * (1.0 - day.water_factor * day.root_factor) + 0.25;
         let q = b.g.graph[node].position;
         // Young leaves are still expanding
@@ -94,8 +104,8 @@ pub fn build(c: &Cultivation, days: &[Day], ber_share: f64) -> (PlantGraph, Vec<
             &format!("liść {}", rank + 1),
             TissueType::LeafPrimordium,
             [q[0] + azimuth.cos() * size * 0.6, q[1] + azimuth.sin() * size * 0.6, q[2] + droop * size * 0.6],
-            health,
-            symptom,
+            1.0 - damage.first().map_or(0.0, |d| d.strength),
+            damage,
             size,
         );
         let l = &mut b.g.graph[leaf];
@@ -120,7 +130,7 @@ pub fn build(c: &Cultivation, days: &[Day], ber_share: f64) -> (PlantGraph, Vec<
     // Growing points on the tips that are left, youngest last
     for (below, dir, order) in tips.into_iter().take(16) {
         let p = b.g.graph[below].position;
-        let m = b.organ("stożek wzrostu", TissueType::Meristem, [0, 1, 2].map(|k| p[k] + dir[k] * 0.8), 1.0, None, 0.0);
+        let m = b.organ("stożek wzrostu", TissueType::Meristem, [0, 1, 2].map(|k| p[k] + dir[k] * 0.8), 1.0, vec![], 0.0);
         b.g.graph[m].branch_order = order;
         b.link(m, below);
     }
@@ -140,7 +150,8 @@ pub fn build(c: &Cultivation, days: &[Day], ber_share: f64) -> (PlantGraph, Vec<
             TissueType::Fruit,
             [p[0] + 0.8 * a.cos(), p[1] + 0.8 * a.sin(), p[2] - 0.8 - size * 0.5],
             if ber { 0.2 } else { 1.0 },
-            ber.then_some(Symptom::BlossomEndRot),
+            // Lesions widen with time, so the oldest fruits look worst
+            if ber { vec![Damage { symptom: Symptom::BlossomEndRot, strength: 1.0 - 0.6 * i as f64 / shown as f64 }] } else { vec![] },
             size,
         );
         b.views[fruit.index()].width_cm = fruit_width * size / fruit_cm;
@@ -171,8 +182,8 @@ struct Builder {
 }
 
 impl Builder {
-    fn organ(&mut self, label: &str, t: TissueType, p: [f64; 3], health: f64, symptom: Option<Symptom>, size_cm: f64) -> NodeIndex {
-        self.views.push(OrganView { health, symptom, size_cm, width_cm: 0.0 });
+    fn organ(&mut self, label: &str, t: TissueType, p: [f64; 3], health: f64, damage: Vec<Damage>, size_cm: f64) -> NodeIndex {
+        self.views.push(OrganView { health, symptom: damage.first().map(|d| d.symptom), damage, size_cm, width_cm: 0.0 });
         self.g.add_node(TissueNode::new(label, t, p).with_auxin(0.1))
     }
 
@@ -184,8 +195,11 @@ impl Builder {
     }
 }
 
-/// Health of a leaf by its age rank (0 = oldest, 1 = youngest) and the day it expanded
-fn leaf_health(day: &Day, expanded: &Day, rank: f64) -> (f64, Option<Symptom>) {
+/// Damage weaker than this is not visible
+const VISIBLE: f64 = 0.15;
+
+/// Symptoms of a leaf by its age rank (0 = oldest, 1 = youngest) and the day it expanded
+fn leaf_damage(day: &Day, expanded: &Day, rank: f64) -> Vec<Damage> {
     let lack = |i: usize| 1.0 - day.nutrient_factor[i];
     let old = |x: f64| (1.6 * x - rank).max(0.0);
     let fixed = |i: usize| 1.0 - expanded.nutrient_factor[i];
@@ -200,10 +214,11 @@ fn leaf_health(day: &Day, expanded: &Day, rank: f64) -> (f64, Option<Symptom>) {
         (0.8 * (1.0 - day.water_factor), Symptom::Wilting),
         (0.8 * (1.0 - day.root_factor), Symptom::WiltingWetSoil),
     ];
-    let (worst, symptom) = damage.into_iter().fold((0.0, None), |a, (d, s)| if d > a.0 { (d, Some(s)) } else { a });
-    if worst < 0.15 {
-        (1.0, None)
-    } else {
-        ((1.0 - worst).clamp(0.0, 1.0), symptom)
-    }
+    let mut visible: Vec<Damage> = damage
+        .into_iter()
+        .filter(|&(strength, _)| strength >= VISIBLE)
+        .map(|(strength, symptom)| Damage { symptom, strength: strength.min(1.0) })
+        .collect();
+    visible.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+    visible
 }

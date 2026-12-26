@@ -90,3 +90,12 @@ td.n, th.n { text-align: right; white-space: nowrap; }
 .chart .tip { position: absolute; top: 34px; white-space: nowrap; }
 .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px 0 8px; }
 .dot.stem { background: #6f9a4e; } .dot.leaf { background: #2f8f3f; } .dot.tip { background: #e0a800; position: static; padding: 0; } .dot.fruit { background: #cf2a1e; } .dot.root { background: #9b7653; }
+.closeup { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; margin-top: 14px; }
+.closeup > div:last-child { flex: 1; min-width: 240px; }
+.closeup p { margin: 8px 0 0; }
+.closeup .picture { width: 170px; display: flex; justify-content: center; }
+.closeup canvas { height: 240px; max-width: 100%; object-fit: contain; }
+#symptoms .check { align-items: center; }
+#symptoms .check input { margin: 0; }
+#symptoms .check { padding-left: 38px; position: relative; min-height: 48px; }
+#symptoms canvas { position: absolute; left: 0; height: 44px; width: 32px; object-fit: contain; }

@@ -268,7 +268,10 @@ function showCharts(days) {
 
 function showPlant(snapshots) {
   $('#plant-panel').hidden = false;
-  plantViewer ??= new Viewer($('#plant-view'));
+  if (!plantViewer) {
+    plantViewer = new Viewer($('#plant-view'));
+    plantViewer.onSelect = i => showCloseup([i]);
+  }
   $('#day').max = snapshots.length - 1;
   $('#day').value = snapshots.length - 1;
   drawPlant(true);
@@ -283,10 +286,33 @@ function drawPlant(reframe) {
   const found = Object.entries(count).map(([k, n]) => `${symptomLabels[k].toLowerCase()} (${n})`).join('; ');
   $('#plant-note').textContent = mode === 'auxin'
     ? 'Ciemniejszy kolor: więcej auksyny. Grubość pędu: siła transportu, czyli przyszłych wiązek przewodzących.'
-    : `Kształt jest schematyczny, a liczba liści i owoców wynika z modelu. ${found ? `Organy z objawami: ${found}.` : 'Żaden organ nie ma objawów.'} Najedź na organ, aby zobaczyć szczegóły.`;
+    : `Kształt jest schematyczny, a liczba liści i owoców wynika z modelu. ${found ? `Organy z objawami: ${found}.` : 'Żaden organ nie ma objawów.'} Kliknij liść lub owoc, aby zobaczyć go z bliska.`;
+  const worst = kind => s.organs.reduce((best, o, i) => (s.graph.nodes[i].tissue_type === kind && (best < 0 || o.health < s.organs[best].health) ? i : best), -1);
+  const leaf = worst('LeafPrimordium'), fruit = worst('Fruit');
+  // The worst leaf and, if any is affected, the worst fruit
+  showCloseup([leaf, fruit].filter((i, k) => i >= 0 && (k === 0 || s.organs[i].symptom)));
   // The frame of the last day is used throughout, so that growth stays visible
   const frame = reframe && new THREE.Box3().setFromPoints(last.snapshots[last.snapshots.length - 1].graph.nodes.map(n => vec(n.pos)));
   plantViewer.show(cropModel(s, mode, symptomLabels), frame);
+}
+/** Large pictures of organs with the features that identify their damage */
+function showCloseup(indices) {
+  const s = last.snapshots[Number($('#day').value)];
+  const kindOf = i => ({ LeafPrimordium: 'leaf', Fruit: 'fruit' })[s.graph.nodes[i].tissue_type];
+  indices = indices.filter(kindOf);
+  if (!indices.length) return;
+  $('#closeup').innerHTML = '';
+  for (const i of indices) $('#closeup').appendChild(closeup(s, i, kindOf(i)));
+}
+
+function closeup(s, i, kind) {
+  const o = s.organs[i], n = s.graph.nodes[i], box = document.createElement('div');
+  box.className = 'closeup';
+  box.innerHTML = `<div class="picture"></div><div><h3>${esc(n.label[0].toUpperCase() + n.label.slice(1))} z bliska, dzień ${s.day}</h3>${o.damage.length
+    ? o.damage.map(d => `<p><b>${esc(symptomLabels[d.symptom])}</b> (nasilenie ${fmt(d.strength * 100, 0)}%)<br>${LOOK[d.symptom]}</p>`).join('')
+    : '<p>Bez objawów.</p>'}</div>`;
+  $('.picture', box).appendChild(drawOrgan(kind, damageMap(o), 480, seedOf(i), o.width_cm / o.size_cm));
+  return box;
 }
 $('#day').addEventListener('input', () => drawPlant(false));
 $('#colour').addEventListener('change', () => drawPlant(false));
@@ -328,6 +354,12 @@ $('#lab-form').addEventListener('submit', async e => {
     catalog = c;
     symptomLabels = Object.fromEntries(c.symptoms.map(s => [s.id, s.label]));
     $('#symptoms').innerHTML = c.symptoms.map(s => `<label class="check"><input type="checkbox" value="${s.id}"> ${esc(s.label)}</label>`).join('');
+    // A picture beside each symptom that has a typical look
+    $$('#symptoms input').forEach(i => {
+      if (!LOOK[i.value] || i.value.startsWith('wilting')) return; // wilting is a posture, not a pattern
+      i.parentElement.title = LOOK[i.value];
+      i.parentElement.prepend(drawOrgan(i.value === 'blossom_end_rot' ? 'fruit' : 'leaf', { [i.value]: 0.8 }, 96, 1, 0.75));
+    });
     $('#add-fertilizer').insertAdjacentHTML('beforeend', c.fertilizers.map((f, i) => `<option value="${i}">${esc(f.name)}</option>`).join(''));
     const options = l => l.map(p => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');
     $('#lab-preset').innerHTML = options(presets.presets);

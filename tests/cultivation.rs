@@ -201,6 +201,23 @@ fn input_is_checked() {
 }
 
 #[test]
+fn overlapping_deficiencies_are_all_shown() {
+    // Far too much feed without calcium, on coco: salt scorch and Ca deficiency
+    let c = crop(|c| {
+        c.medium.kind = MediumKind::Coco;
+        c.water = Water { ph: 6.5, ca: 5.0, mg: 2.0, na: 5.0, hco3: Some(10.0) };
+        c.fertilizers = vec![product("20-20-20", 4.0, 1)];
+    });
+    let r = simulate(&c);
+    let (_, organs) = crop_graph::build(&c, &r.days, r.ber_share);
+    let most = organs.iter().max_by_key(|o| o.damage.len()).unwrap();
+    assert!(most.damage.len() >= 2, "{most:?}");
+    assert!(most.damage.windows(2).all(|d| d[0].strength >= d[1].strength));
+    assert_eq!(most.symptom, Some(most.damage[0].symptom));
+    assert!(organs.iter().flat_map(|o| &o.damage).all(|d| (0.0..=1.0).contains(&d.strength)));
+}
+
+#[test]
 fn deficiency_shows_in_the_right_leaves() {
     let leaves = |c: &Cultivation| {
         let r = simulate(c);

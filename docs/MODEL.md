@@ -88,6 +88,29 @@ przestrzenny jest schematyczny: 9 węzłów na pędzie głównym, potem rozwidle
 węźle, jak u papryki. Rysowane są najwyżej 72 liście i 36 owoców. Na tym grafie działa
 model kanalizacji auksyny. Wynik auksyny **nie wpływa** na diagnozę.
 
+### Wygląd uszkodzeń
+
+Liść jest **jednym węzłem** grafu: ma jeden bilans składników i jedno nasilenie każdego
+objawu (może mieć kilka naraz). Rozkład uszkodzeń wewnątrz blaszki nie wynika z transportu
+w liściu, tylko z reguł w `static/leaf.js`, liczonych dla każdego punktu blaszki z jego
+odległości od nerwów, brzegu i czubka:
+
+| Przyczyna | Wzór na liściu lub owocu |
+|---|---|
+| N | równomierne żółknięcie razem z nerwami, stare liście |
+| P | ciemny, matowy liść, fiolet od nerwów i brzegów |
+| K | żółty brzeg, który zasycha od czubka do środka, potem plamy między nerwami |
+| Mg | żółto między nerwami, szerokie zielone pasy przy nerwach i u nasady |
+| Fe | cienka zielona siatka na żółtym, potem białym tle, młode liście |
+| Ca | młody liść zniekształcony, z postrzępionym martwym brzegiem |
+| zasolenie | sucha końcówka i brzeg z ostrą granicą, bez żółtego pasa |
+| Ca w owocu | plama od czubka: jasnobrązowa obwódka, ciemniejszy środek |
+
+Opisy N, P, K, Mg i Fe, zasolenia oraz zgnilizny są w źródłach poniżej. Wygląd młodych liści
+przy braku Ca oraz szerokość pasów i tempo ich rozrastania to przybliżenie. Źródła różnią się
+co do K (jedno badanie widziało pierwsze objawy na młodych liściach) i koloru zgnilizny (od
+jasnobrązowego po czarny).
+
 ## Założenia bez dobrego źródła
 
 Te wartości dobrano tak, aby przebieg był rozsądny. Poprawiaj je w pierwszej kolejności,
@@ -111,6 +134,7 @@ policz okresy osobno.
 
 - Zakresy składników w liściach papryki: [OMAFRA](https://cropipm.omafra.gov.on.ca/en-ca/soil-diagnostics/plant-tissue-analysis/pepper-nutrient-sufficiency-ranges)
 - Sucha zgnilizna wierzchołkowa: [UF/IFAS SS497](https://edis.ifas.ufl.edu/publication/SS497/pdf), [Mayorga i in. 2020](https://nambeesanlab.uga.edu/files/2020/09/Mayorga-et-al.-2020.pdf), [UGA C938](https://openscholar.uga.edu/record/25057/files/C938.pdf)
+- Wygląd niedoborów: [papryka słodka, UNESP](https://repositorio.unesp.br/items/21d95c3b-2d07-417c-90b0-b95a1b9b5e56/full), [Yara, potas](https://www.yara.co.uk/crop-nutrition/sweet-pepper/nutrient-deficiencies-pepper/potassium-deficiency-pepper/), [chili, celkau.in](https://celkau.in/crops/vegetables/chilli/deficiency.php), [zasolenie, UMD](https://extension.umd.edu/resource/high-soluble-salts-problem-some-high-tunnels), [zgnilizna, NC State](https://content.ces.ncsu.edu/blossom-end-rot-of-tomato-pepper-and-watermelon)
 - Światło: [MSU](https://bluedynamo.msu.edu/uploads/resources/pdfs/lightingvegetables.pdf), [Purdue HO-238](https://www.extension.purdue.edu/extmedia/HO/HO-238-B-W.pdf)
 - Zasadowość wody: [Purdue HO-242](https://www.extension.purdue.edu/extmedia/HO/HO-242-W.pdf), [UMass](https://www.umass.edu/agriculture-food-environment/book/export/html/9860)
 - Zasolenie: [USDA](https://www.ars.usda.gov/ARSUserFiles/20360500/pdf_pubs/P2246.pdf), [FAO](https://www.fao.org/4/Y4263E/y4263e0e.htm)
