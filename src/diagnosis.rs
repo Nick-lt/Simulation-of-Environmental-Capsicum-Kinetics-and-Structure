@@ -4,7 +4,10 @@
 //!
 //! User-facing texts are in Polish.
 
+use crate::blade::{Case, Leaf};
+use crate::canopy::Canopy;
 use crate::crop::*;
+use crate::crop_graph::{leaf_damage, VISIBLE};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -21,6 +24,7 @@ pub enum Symptom {
     Wilting,
     WiltingWetSoil,
     LeafTipBurnSaltCrust,
+    DroughtScorch,
     Leggy,
     Stunted,
     LushNoFruit,
@@ -28,7 +32,7 @@ pub enum Symptom {
 }
 
 impl Symptom {
-    pub const ALL: [Symptom; 15] = [
+    pub const ALL: [Symptom; 16] = [
         Symptom::OldLeavesYellow,
         Symptom::OldLeavesInterveinal,
         Symptom::OldLeafEdgesBurnt,
@@ -37,6 +41,7 @@ impl Symptom {
         Symptom::PurpleLeaves,
         Symptom::BleachedPatches,
         Symptom::LeafTipBurnSaltCrust,
+        Symptom::DroughtScorch,
         Symptom::Wilting,
         Symptom::WiltingWetSoil,
         Symptom::Stunted,
@@ -56,6 +61,7 @@ impl Symptom {
             Symptom::PurpleLeaves => "Fioletowe zabarwienie liści lub łodyg",
             Symptom::BleachedPatches => "Białe, papierowe plamy na liściach lub owocach",
             Symptom::LeafTipBurnSaltCrust => "Przypalone końcówki liści, biały nalot na podłożu",
+            Symptom::DroughtScorch => "Zaschnięte końcówki i pola między nerwami po przesuszeniu",
             Symptom::Wilting => "Więdnięcie przy suchym podłożu",
             Symptom::WiltingWetSoil => "Więdnięcie mimo mokrego podłoża",
             Symptom::Stunted => "Zahamowany wzrost",
@@ -77,6 +83,7 @@ impl Symptom {
             Symptom::PurpleLeaves => "cecha odmiany (antocyjany pod silnym światłem lub UV)",
             Symptom::BleachedPatches => "brak hartowania po wystawieniu na słońce, oprysk w pełnym słońcu",
             Symptom::LeafTipBurnSaltCrust => "chlorki lub fluor w wodzie, za mocny oprysk dolistny",
+            Symptom::DroughtScorch => "gorący, suchy wiatr, uszkodzone korzenie",
             Symptom::Wilting => "zbyt mała bryła korzeniowa, bardzo suchy wiatr",
             Symptom::WiltingWetSoil => "fytoftoroza, fuzarioza lub werticilioza, larwy ziemiórek w korzeniach",
             Symptom::Stunted => "nicienie, wirusy, zbyt zimne podłoże po sadzeniu",
@@ -84,6 +91,36 @@ impl Symptom {
             Symptom::FlowerDrop => "brak zapylenia (powietrze stoi, brak owadów), wciornastki, częste przestawianie rośliny",
             Symptom::LushNoFruit => "zbyt młoda roślina, brak zapylenia",
             Symptom::BlossomEndRot => "oparzenie słoneczne owocu, antraknoza, uszkodzenie korzeni przy pieleniu",
+        }
+    }
+
+    /// The shortage that alone gives this damage to a leaf, if it is a matter of tissue
+    pub fn case(self) -> Option<Case> {
+        Some(match self {
+            Symptom::OldLeavesYellow => Case::Lack(N),
+            Symptom::PurpleLeaves => Case::Lack(P),
+            Symptom::OldLeafEdgesBurnt => Case::Lack(K),
+            Symptom::YoungLeavesDeformed => Case::Lack(CA),
+            Symptom::OldLeavesInterveinal => Case::Lack(MG),
+            Symptom::YoungLeavesInterveinal => Case::Lack(FE),
+            Symptom::LeafTipBurnSaltCrust => Case::Salt,
+            Symptom::DroughtScorch => Case::Drought,
+            _ => return None,
+        })
+    }
+
+    /// What happens in the leaf, for damage without a separate entry in the diagnosis
+    fn direct_cause(self) -> &'static str {
+        match self {
+            Symptom::OldLeavesYellow => "roślina wycofuje azot z tych liści",
+            Symptom::PurpleLeaves => "roślina wycofuje fosfor z tych liści",
+            Symptom::OldLeafEdgesBurnt => "za mało potasu w tkance",
+            Symptom::YoungLeavesDeformed => "za mało wapnia, gdy liść rósł",
+            Symptom::OldLeavesInterveinal => "roślina wycofuje magnez z tych liści",
+            Symptom::YoungLeavesInterveinal => "za mało żelaza, gdy liść rósł",
+            Symptom::LeafTipBurnSaltCrust => "sól odkłada się tam, gdzie kończy się strumień wody",
+            Symptom::WiltingWetSoil => "korzenie bez tlenu",
+            _ => "przejściowy brak wody",
         }
     }
 }
@@ -163,6 +200,8 @@ pub struct Report {
     pub verdict: String,
     pub issues: Vec<Issue>,
     pub predicted: Vec<PredictedSymptom>,
+    /// How many leaves carry several kinds of damage at once, and which
+    pub overlap: Option<String>,
     pub comparison: Vec<Comparison>,
     /// Share of reported and clearly simulated symptoms on which both agree;
     /// `None` when no observations were given
@@ -329,7 +368,7 @@ impl Context<'_> {
                     format!("Roślinie brakuje wody przez {} z {} dni.", r.dry_days, r.days.len()),
                     format!("Pod koniec okresu zdrowa roślina zużywa ok. {} l dziennie.", num(peak, 1)),
                 ],
-                &[Symptom::Wilting, Symptom::Stunted, Symptom::FlowerDrop],
+                &[Symptom::Wilting, Symptom::DroughtScorch, Symptom::Stunted, Symptom::FlowerDrop],
                 format!(
                     "Podlewaj tak, by dostarczyć ok. {} l dziennie w szczycie sezonu, aż trochę wody wycieknie dołem. Podlewaj, gdy zużyta jest połowa wody z podłoża. W pojemniku {} l podlewanie częściej niż raz dziennie oznacza za małą doniczkę.",
                     num(peak * 1.15, 1), num(c.medium.volume_l, 0)
@@ -693,6 +732,9 @@ fn levers(c: &Cultivation, r: &CropResult) -> Vec<(&'static str, String, Cultiva
             try_change(group, text.into(), &|n| n.fertilizers.push(Fertilizer { dose, every, ..cat[i].clone() }));
         };
         add("calcium", "Dodatkowo saletra wapniowa 0,6 g/l co drugie podlewanie", 5, 0.6, 2);
+        add("potassium", "Dodatkowo NPK 6-12-36 0,5 g/l co drugie podlewanie", 2, 0.5, 2);
+        add("potassium", "Dodatkowo saletra potasowa 0,5 g/l co drugie podlewanie", 6, 0.5, 2);
+        add("phosphorus", "Dodatkowo fosforan monopotasowy 0,2 g/l co trzecie podlewanie", 7, 0.2, 3);
         add("magnesium", "Dodatkowo siarczan magnezu 0,5 g/l co trzecie podlewanie", 8, 0.5, 3);
         add("iron", "Dodatkowo chelat żelaza EDDHA 0,02 g/l co trzecie podlewanie", 12, 0.02, 3);
     }
@@ -744,8 +786,6 @@ fn plan(c: &Cultivation, base: &CropResult) -> (Vec<String>, Outcome) {
     (steps, outcome(&result))
 }
 
-/// A symptom counts as simulated from this strength on
-const VISIBLE: f64 = 0.15;
 /// A simulated symptom this strong should be noticed on a real plant
 const OBVIOUS: f64 = 0.4;
 
@@ -782,8 +822,54 @@ fn compare(observed: &[Symptom], predicted: &[PredictedSymptom]) -> (Vec<Compari
 }
 
 pub fn diagnose(c: &Cultivation) -> Result<Report, String> {
+    examine(c, &[c.days]).map(|e| e.report)
+}
+
+pub struct Examination {
+    pub report: Report,
+    pub canopy: Canopy,
+    /// Leaves at the end of each requested day
+    pub leaves: Vec<Vec<Leaf>>,
+}
+
+/// Average strength on the worst leaves; damage to a few of them is noticed
+const WORST_LEAVES: usize = 4;
+
+/// Damage to leaves as the leaf model gives it
+fn seen_on_leaves(day: &Day, leaves: &[Leaf]) -> (Vec<(Symptom, f64)>, Option<String>) {
+    let damage: Vec<Vec<(Symptom, f64)>> = leaves.iter().map(|l| leaf_damage(day, l).iter().map(|d| (d.symptom, d.strength)).collect()).collect();
+    let seen = Symptom::ALL
+        .iter()
+        .filter_map(|&s| {
+            let mut v: Vec<f64> = damage.iter().map(|d| d.iter().find(|d| d.0 == s).map_or(0.0, |d| d.1)).collect();
+            v.sort_by(|a, b| b.total_cmp(a));
+            let n = WORST_LEAVES.min(v.len());
+            let strength = v[..n].iter().sum::<f64>() / n as f64;
+            (strength >= VISIBLE).then_some((s, strength))
+        })
+        .collect();
+    let mut sets: std::collections::BTreeMap<Vec<Symptom>, usize> = Default::default();
+    for d in damage.iter().filter(|d| d.len() > 1) {
+        let mut set: Vec<Symptom> = d.iter().map(|d| d.0).collect();
+        set.sort();
+        *sets.entry(set).or_default() += 1;
+    }
+    let several: usize = sets.values().sum();
+    let overlap = sets.iter().max_by_key(|(_, &n)| n).map(|(set, _)| {
+        let names: Vec<String> = set.iter().map(|s| s.label().to_lowercase()).collect();
+        format!("Na {several} z {} liści modelu widać kilka uszkodzeń naraz. Najczęstszy zestaw: {}.", leaves.len(), names.join(" + "))
+    });
+    (seen, overlap)
+}
+
+/// Diagnosis together with the leaves on the days `at` (ascending). What is seen on the
+/// plant refers to the last of them.
+pub fn examine(c: &Cultivation, at: &[u32]) -> Result<Examination, String> {
     c.validate()?;
     let r = simulate(c);
+    let canopy = Canopy::new(c, &r.days);
+    let leaves = canopy.grow(at);
+    let (seen, overlap) = seen_on_leaves(&r.days[at[at.len() - 1] as usize - 1], leaves.last().expect("at least one day"));
     let mut ctx = Context { c, r: &r, issues: vec![] };
     ctx.light();
     ctx.temperature();
@@ -799,7 +885,13 @@ pub fn diagnose(c: &Cultivation) -> Result<Report, String> {
         .iter()
         .filter_map(|&s| {
             // `issues` is sorted, so the first match is the strongest cause
-            let i = issues.iter().find(|i| i.symptoms.contains(&s))?;
+            let issue = issues.iter().find(|i| i.symptoms.contains(&s));
+            if s.case().is_some() || matches!(s, Symptom::Wilting | Symptom::WiltingWetSoil) {
+                let &(_, strength) = seen.iter().find(|l| l.0 == s)?;
+                let cause = issue.map_or(s.direct_cause().to_string(), |i| i.title.to_lowercase());
+                return Some(PredictedSymptom { symptom: s, label: s.label(), strength, cause });
+            }
+            let i = issue?;
             // An issue that is itself a symptom (blossom-end rot) lists its causes
             let listed = i.evidence.iter().find_map(|e| e.strip_prefix("Przyczyny: "));
             let cause = listed.map_or(i.title.to_lowercase(), |c| c.trim_end_matches('.').to_string());
@@ -823,10 +915,11 @@ pub fn diagnose(c: &Cultivation) -> Result<Report, String> {
         _ => "Warunki są dobre. Model nie widzi istotnych ograniczeń.".to_string(),
     };
 
-    Ok(Report {
+    let report = Report {
         verdict,
         issues,
         predicted,
+        overlap,
         comparison,
         agreement,
         improvements,
@@ -838,7 +931,8 @@ pub fn diagnose(c: &Cultivation) -> Result<Report, String> {
         water_alkalinity_meq: c.water.alkalinity(),
         water_hardness_dh: c.water.hardness_dh(),
         result: r,
-    })
+    };
+    Ok(Examination { report, canopy, leaves })
 }
 
 /// Plain-text report for the terminal
@@ -864,6 +958,15 @@ pub fn render_text(r: &Report) -> String {
             let _ = writeln!(o, "     {e}");
         }
         let _ = writeln!(o, "     Co zrobić: {}", i.action);
+    }
+    if !r.predicted.is_empty() {
+        let _ = writeln!(o, "\nCo powinno być widać na roślinie:");
+        for p in &r.predicted {
+            let _ = writeln!(o, "  - {} ({}): {}", p.label, percent(p.strength.min(1.0)), p.cause);
+        }
+        if let Some(overlap) = &r.overlap {
+            let _ = writeln!(o, "  {overlap}");
+        }
     }
     if !r.comparison.is_empty() {
         let _ = writeln!(o, "\nPorównanie z Twoją rośliną (zgodność {}):", percent(r.agreement.unwrap_or(0.0)));

@@ -404,18 +404,78 @@ pub struct DiagnoseResponse {
 }
 
 fn run_diagnosis(c: crate::crop::Cultivation) -> Result<DiagnoseResponse, String> {
-    let report = crate::diagnosis::diagnose(&c)?;
-    let days = &report.result.days;
-    let mut wanted: Vec<usize> = (1..=SNAPSHOTS as usize).map(|i| i * days.len() / SNAPSHOTS as usize).filter(|&d| d > 0).collect();
+    let mut wanted: Vec<u32> = (1..=SNAPSHOTS).map(|i| i * c.days / SNAPSHOTS).filter(|&d| d > 0).collect();
     wanted.dedup();
+    let crate::diagnosis::Examination { report, canopy, leaves } = crate::diagnosis::examine(&c, &wanted)?;
     let snapshots = wanted
-        .into_iter()
-        .map(|d| {
-            let (graph, organs) = crate::crop_graph::build(&c, &days[..d], report.result.ber_share);
-            Snapshot { day: days[d - 1].day, graph: extract_graph_3d(&graph), organs }
+        .iter()
+        .zip(&leaves)
+        .map(|(&day, leaves)| {
+            let today = &report.result.days[day as usize - 1];
+            let (graph, organs) = crate::crop_graph::build(&c, today, &canopy, leaves, report.result.ber_share);
+            Snapshot { day, graph: extract_graph_3d(&graph), organs }
         })
         .collect();
     Ok(DiagnoseResponse { report, snapshots })
+}
+
+#[derive(Debug, Deserialize)]
+struct LeafRequest {
+    cultivation: crate::crop::Cultivation,
+    day: u32,
+    /// `OrganView::leaf`
+    leaf: usize,
+}
+
+/// One quantity in every node of a blade
+#[derive(Debug, Serialize)]
+struct LeafMap {
+    label: &'static str,
+    unit: &'static str,
+    /// Content below which growth suffers
+    critical: Option<f64>,
+    values: Vec<f64>,
+}
+
+fn run_leaf(q: LeafRequest) -> Result<Vec<LeafMap>, String> {
+    use crate::crop::{CRITICAL, FE};
+    q.cultivation.validate()?;
+    let r = crate::crop::simulate(&q.cultivation);
+    let canopy = crate::canopy::Canopy::new(&q.cultivation, &r.days);
+    if q.leaf >= canopy.leaves.len() || q.day > q.cultivation.days {
+        return Err("Nie ma takiego liścia.".to_string());
+    }
+    let leaf = canopy.leaf(q.leaf, &[q.day]).remove(0).ok_or("Tego dnia liścia jeszcze nie było.")?;
+    let today = canopy.leaves[q.leaf].on(q.day);
+    let round = |x: f64| (x * 1000.0).round() / 1000.0;
+    let map = |label, unit, critical, values: Vec<f64>| LeafMap { label, unit, critical, values: values.into_iter().map(round).collect() };
+    let names = ["Azot (N)", "Fosfor (P)", "Potas (K)", "Wapń (Ca)", "Magnez (Mg)", "Żelazo (Fe)"];
+    let mut maps: Vec<LeafMap> = (0..6)
+        .map(|i| {
+            let (unit, k) = if i == FE { ("ppm s.m.", 1000.0) } else { ("mg/g s.m.", 1.0) };
+            map(names[i], unit, Some(CRITICAL[i] * k), leaf.content[i].iter().map(|x| x * k).collect())
+        })
+        .collect();
+    let percent = |v: Vec<f64>| v.into_iter().map(|x| 100.0 * x).collect();
+    maps.push(map("Sól w ścianach komórkowych", "mmol/l", None, leaf.apoplast.clone()));
+    maps.push(map("Potencjał wody w południe", "MPa", None, crate::blade::blade().drop.iter().map(|d| today.potential - today.fall * d).collect()));
+    maps.push(map("Turgor w południe", "MPa", None, leaf.turgor.clone()));
+    maps.push(map("Chlorofil", "% zdrowego", None, percent(leaf.chlorophyll.clone())));
+    maps.push(map("Martwa tkanka", "%", None, percent((0..leaf.turgor.len()).map(|x| leaf.dead_total(x)).collect())));
+    Ok(maps)
+}
+
+/// Maps of nutrients, salt and water inside one leaf
+async fn handle_leaf(body: axum::body::Bytes) -> axum::response::Response {
+    let q = match serde_json::from_slice(&body) {
+        Ok(q) => q,
+        Err(e) => return bad_request(format!("Nieprawidłowe dane: {e}")),
+    };
+    match tokio::task::spawn_blocking(move || run_leaf(q)).await {
+        Ok(Ok(r)) => Json(r).into_response(),
+        Ok(Err(e)) => bad_request(e),
+        Err(e) => bad_request(format!("Błąd symulacji: {e}")),
+    }
 }
 
 async fn handle_diagnose(body: axum::body::Bytes) -> axum::response::Response {
@@ -437,10 +497,14 @@ async fn handle_diagnose(body: axum::body::Bytes) -> axum::response::Response {
 /// What the form needs: defaults, fertilizer types and symptom names
 async fn handle_catalog() -> Json<serde_json::Value> {
     use crate::diagnosis::Symptom;
+    let blade = crate::blade::blade();
+    // What each shortage alone does to a leaf, as computed by the leaf model
+    let example = |s: Symptom| s.case().map(|c| crate::crop_graph::tissue_code(&c.leaf(35)));
     Json(serde_json::json!({
+        "blade": {"cell": blade.cell, "vein": blade.tissue.iter().map(|t| u8::from(matches!(t, crate::blade::Tissue::Midrib | crate::blade::Tissue::SideVein))).collect::<Vec<_>>()},
         "defaults": crate::crop::Cultivation::default(),
         "fertilizers": crate::crop::catalog(),
-        "symptoms": Symptom::ALL.map(|s| serde_json::json!({"id": s, "label": s.label()})),
+        "symptoms": Symptom::ALL.map(|s| serde_json::json!({"id": s, "label": s.label(), "example": example(s)})),
         "critical": crate::crop::CRITICAL,
     }))
 }
@@ -480,6 +544,7 @@ pub async fn start(config: ServerConfig) {
         .route("/api/presets", get(handle_presets))
         .route("/api/catalog", get(handle_catalog))
         .route("/api/diagnose", post(handle_diagnose))
+        .route("/api/leaf", post(handle_leaf))
         .route("/api/simulate/run", post(handle_simulate))
         .route("/api/simulate/grow", post(handle_grow))
         .layer(cors)

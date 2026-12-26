@@ -555,7 +555,7 @@ pub const FE: usize = 5;
 /// starts to suffer) and minimal (growth stops)
 pub const TARGET: [f64; 6] = [36.0, 4.0, 38.0, 18.0, 6.0, 0.10];
 pub const CRITICAL: [f64; 6] = [25.0, 2.5, 25.0, 9.0, 3.0, 0.05];
-const MINIMAL: [f64; 6] = [10.0, 1.0, 9.0, 3.0, 1.0, 0.015];
+pub const MINIMAL: [f64; 6] = [10.0, 1.0, 9.0, 3.0, 1.0, 0.015];
 /// Concentrations in fruit dry matter (mg/g); Ca is treated separately
 const IN_FRUIT: [f64; 6] = [22.0, 3.5, 28.0, 0.0, 1.7, 0.05];
 /// Fruit Ca (mg/g) below which the risk of blossom-end rot starts to rise
@@ -622,7 +622,11 @@ pub struct Day {
     pub water_factor: f64,
     pub salt_factor: f64,
     pub root_factor: f64,
+    /// The same as `water`, but averaged between morning and evening
+    pub water_mean: f64,
     pub transpiration_l: f64,
+    /// N, P, K, Ca, Mg, Fe taken up today (mg)
+    pub uptake_mg: [f64; 6],
     pub leaf_area_m2: f64,
     pub vegetative_g: f64,
     pub fruit_dry_g: f64,
@@ -982,6 +986,7 @@ pub fn simulate(c: &Cultivation) -> CropResult {
         r.days.push(Day {
             day,
             water: (water - wilting) / (capacity - wilting),
+            water_mean: available - 0.5 * transpiration / (capacity - wilting),
             ec,
             ph,
             solution: [sol_n, sol.p, sol.k, sol.ca, sol.mg, supply_fe.1],
@@ -991,6 +996,7 @@ pub fn simulate(c: &Cultivation) -> CropResult {
             salt_factor,
             root_factor,
             transpiration_l: transpiration,
+            uptake_mg: taken,
             leaf_area_m2: leaf_area,
             vegetative_g: veg,
             fruit_dry_g: fruit,
@@ -1009,4 +1015,4 @@ pub fn simulate(c: &Cultivation) -> CropResult {
 }
 
 /// Specific leaf area (m²/g)
-const SLA: f64 = 0.022;
+pub const SLA: f64 = 0.022;

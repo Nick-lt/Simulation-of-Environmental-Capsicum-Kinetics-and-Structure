@@ -195,7 +195,8 @@ $('#crop-form').addEventListener('submit', async e => {
   $('#form-error').textContent = '';
   $('#run').disabled = true;
   try {
-    last = await api('/api/diagnose', read());
+    const input = read();
+    last = { ...await api('/api/diagnose', input), input };
     showReport(last);
     // One-column layout: the report is far below the button
     if (started && innerWidth <= 860) $('#results').scrollIntoView({ behavior: 'smooth' });
@@ -218,9 +219,12 @@ function showReport(r) {
   if (r.comparison.length) {
     html += `<div class="panel"><h2>Symulacja a Twoja roślina${r.agreement === null ? '' : `: zgodność ${fmt(r.agreement * 100, 0)}%`}</h2>
       ${r.comparison.map(c => `<div class="issue"><div class="issue-head"><h3>${esc(c.label)}</h3><span class="tag ${c.agreement}">${AGREEMENT[c.agreement]}</span></div><p>${esc(c.note)}</p></div>`).join('')}</div>`;
-  } else if (r.predicted.length) {
-    html += `<div class="panel"><h2>Tak powinna wyglądać Twoja roślina</h2><ul>${r.predicted.map(p => `<li>${esc(p.label)}</li>`).join('')}</ul>
-      <p class="hint">Zaznacz w formularzu, co naprawdę widzisz, i uruchom ponownie. Dostaniesz porównanie.</p></div>`;
+  }
+  if (r.predicted.length) {
+    html += `<div class="panel"><h2>Co powinno być widać na roślinie</h2><div class="scroll"><table><tr><th>Objaw</th><th class="n">Nasilenie</th><th>Skąd się bierze</th></tr>
+      ${r.predicted.map(p => `<tr><td>${esc(p.label)}</td><td class="n">${fmt(Math.min(p.strength, 1) * 100, 0)}%</td><td>${esc(p.cause)}</td></tr>`).join('')}</table></div>
+      ${r.overlap ? `<p>${esc(r.overlap)}</p>` : ''}
+      ${r.comparison.length ? '' : '<p class="hint">Zaznacz w formularzu, co naprawdę widzisz, i uruchom ponownie. Dostaniesz porównanie.</p>'}</div>`;
   }
   if (r.issues.length) {
     html += `<div class="panel"><h2>Problemy i co z nimi zrobić</h2>${r.issues.map(i => `<div class="issue">
@@ -282,15 +286,19 @@ function drawPlant(reframe) {
   const s = last.snapshots[Number($('#day').value)], mode = $('#colour').value;
   $('#day-label').textContent = s.day;
   const count = {};
-  s.organs.forEach(o => { if (o.symptom) count[o.symptom] = (count[o.symptom] || 0) + 1; });
+  s.organs.forEach(o => o.damage.forEach(d => { count[d.symptom] = (count[d.symptom] || 0) + 1; }));
   const found = Object.entries(count).map(([k, n]) => `${symptomLabels[k].toLowerCase()} (${n})`).join('; ');
   $('#plant-note').textContent = mode === 'auxin'
     ? 'Ciemniejszy kolor: więcej auksyny. Grubość pędu: siła transportu, czyli przyszłych wiązek przewodzących.'
-    : `Kształt jest schematyczny, a liczba liści i owoców wynika z modelu. ${found ? `Organy z objawami: ${found}.` : 'Żaden organ nie ma objawów.'} Kliknij liść lub owoc, aby zobaczyć go z bliska.`;
-  const worst = kind => s.organs.reduce((best, o, i) => (s.graph.nodes[i].tissue_type === kind && (best < 0 || o.health < s.organs[best].health) ? i : best), -1);
-  const leaf = worst('LeafPrimordium'), fruit = worst('Fruit');
-  // The worst leaf and, if any is affected, the worst fruit
-  showCloseup([leaf, fruit].filter((i, k) => i >= 0 && (k === 0 || s.organs[i].symptom)));
+    : `Kształt jest schematyczny, a liczba liści i owoców wynika z modelu. ${found ? `Organy z objawami: ${found}.` : 'Żaden organ nie ma objawów.'} Kliknij liść lub owoc, aby zobaczyć go z bliska. Kolory liści liczy model, a opisy obok mówią, jak objaw wygląda na prawdziwej roślinie.`;
+  // One of the older leaves, one of the younger ones and a fruit: those with the most
+  // kinds of damage, and among these the worst
+  const all = kind => s.organs.map((_, i) => i).filter(i => s.graph.nodes[i].tissue_type === kind);
+  const rank = i => s.organs[i].damage.length - s.organs[i].health;
+  const worst = list => list.reduce((best, i) => (best === undefined || rank(i) > rank(best) ? i : best), undefined);
+  const leaves = all('LeafPrimordium'), half = Math.ceil(leaves.length / 2);
+  const picked = [leaves.slice(0, half), leaves.slice(half), all('Fruit')].map(worst);
+  showCloseup(picked.filter((i, k) => i !== undefined && (k === 0 || s.organs[i].symptom)));
   // The frame of the last day is used throughout, so that growth stays visible
   const frame = reframe && new THREE.Box3().setFromPoints(last.snapshots[last.snapshots.length - 1].graph.nodes.map(n => vec(n.pos)));
   plantViewer.show(cropModel(s, mode, symptomLabels), frame);
@@ -308,11 +316,49 @@ function showCloseup(indices) {
 function closeup(s, i, kind) {
   const o = s.organs[i], n = s.graph.nodes[i], box = document.createElement('div');
   box.className = 'closeup';
-  box.innerHTML = `<div class="picture"></div><div><h3>${esc(n.label[0].toUpperCase() + n.label.slice(1))} z bliska, dzień ${s.day}</h3>${o.damage.length
+  box.innerHTML = `<div class="picture"></div><div><h3>${esc(n.label[0].toUpperCase() + n.label.slice(1))} z bliska, dzień ${s.day}</h3>
+    ${kind === 'leaf' ? '<label class="field">Pokaż <select><option value="">Wygląd liścia</option></select></label><p class="legend" hidden></p>' : ''}
+    ${o.damage.length
     ? o.damage.map(d => `<p><b>${esc(symptomLabels[d.symptom])}</b> (nasilenie ${fmt(d.strength * 100, 0)}%)<br>${LOOK[d.symptom]}</p>`).join('')
     : '<p>Bez objawów.</p>'}</div>`;
-  $('.picture', box).appendChild(drawOrgan(kind, damageMap(o), 480, seedOf(i), o.width_cm / o.size_cm));
+  const picture = $('.picture', box);
+  if (kind === 'fruit') picture.appendChild(drawFruit(damageMap(o), 480, seedOf(i), o.width_cm / o.size_cm));
+  else {
+    picture.appendChild(drawLeaf(o.tissue, 480, seedOf(i)));
+    leafMaps(box, s.day, o, seedOf(i));
+  }
   return box;
+}
+
+/** Lets the user look at nutrients, salt and water inside the leaf; the values are fetched
+ *  when first needed */
+function leafMaps(box, day, organ, seed) {
+  const select = $('select', box), legend = $('.legend', box), picture = $('.picture', box), cultivation = last.input;
+  let maps = null;
+  const load = async () => {
+    if (maps) return;
+    maps = await api('/api/leaf', { cultivation, day, leaf: organ.leaf });
+    select.insertAdjacentHTML('beforeend', maps.map((m, i) => `<option value="${i}">${esc(m.label)}</option>`).join(''));
+  };
+  const show = () => {
+    const m = select.value === '' ? null : maps[Number(select.value)];
+    legend.hidden = !m;
+    if (!m) { picture.replaceChildren(drawLeaf(organ.tissue, 480, seed)); return; }
+    const min = Math.min(...m.values), max = Math.max(...m.values);
+    const digits = max - min < 2 ? 2 : max - min < 20 ? 1 : 0, value = v => `${fmt(v, digits)} ${m.unit}`;
+    const canvas = drawLeafMap(m.values, min, max, 480);
+    picture.replaceChildren(canvas);
+    legend.innerHTML = `<span class="scale"><span>${value(min)}</span><i></i><span>${value(max)}</span></span>
+      ${m.critical === null ? '' : `Poniżej ${value(m.critical)} brakuje go tkance: ${fmt(100 * m.values.filter(v => v < m.critical).length / m.values.length, 0)}% blaszki. `}<output>Wskaż miejsce na liściu, aby odczytać wartość.</output>`;
+    canvas.addEventListener('pointermove', e => {
+      const r = canvas.getBoundingClientRect(), scale = Math.min(r.width / canvas.width, r.height / canvas.height);
+      const x = (e.clientX - r.left - r.width / 2) / (canvas.height * scale), t = 0.5 - (e.clientY - r.top - r.height / 2) / (canvas.height * scale);
+      if (t <= 0 || t >= 1 || Math.abs(x) > halfWidth(t)) return;
+      $('output', legend).textContent = `W tym miejscu: ${value(nodesNear(t, x).reduce((s, [node, w]) => s + w * m.values[node], 0))}`;
+    });
+  };
+  load().catch(e => { legend.hidden = false; legend.textContent = `Nie udało się wczytać map: ${e.message}`; });
+  select.addEventListener('change', show);
 }
 $('#day').addEventListener('input', () => drawPlant(false));
 $('#colour').addEventListener('change', () => drawPlant(false));
@@ -352,13 +398,15 @@ $('#lab-form').addEventListener('submit', async e => {
   try {
     const [c, presets] = await Promise.all([api('/api/catalog'), api('/api/presets')]);
     catalog = c;
+    setBlade(c.blade);
     symptomLabels = Object.fromEntries(c.symptoms.map(s => [s.id, s.label]));
     $('#symptoms').innerHTML = c.symptoms.map(s => `<label class="check"><input type="checkbox" value="${s.id}"> ${esc(s.label)}</label>`).join('');
     // A picture beside each symptom that has a typical look
     $$('#symptoms input').forEach(i => {
-      if (!LOOK[i.value] || i.value.startsWith('wilting')) return; // wilting is a posture, not a pattern
+      const example = c.symptoms.find(s => s.id === i.value).example, rot = i.value === 'blossom_end_rot';
+      if (!example && !rot) return;
       i.parentElement.title = LOOK[i.value];
-      i.parentElement.prepend(drawOrgan(i.value === 'blossom_end_rot' ? 'fruit' : 'leaf', { [i.value]: 0.8 }, 96, 1, 0.75));
+      i.parentElement.prepend(rot ? drawFruit({ blossom_end_rot: 0.8 }, 96, 1, 0.75) : drawLeaf(example, 96));
     });
     $('#add-fertilizer').insertAdjacentHTML('beforeend', c.fertilizers.map((f, i) => `<option value="${i}">${esc(f.name)}</option>`).join(''));
     const options = l => l.map(p => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');

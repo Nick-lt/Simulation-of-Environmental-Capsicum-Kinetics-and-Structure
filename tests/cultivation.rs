@@ -209,7 +209,7 @@ fn overlapping_deficiencies_are_all_shown() {
         c.fertilizers = vec![product("20-20-20", 4.0, 1)];
     });
     let r = simulate(&c);
-    let (_, organs) = crop_graph::build(&c, &r.days, r.ber_share);
+    let (_, organs) = crop_graph::at_harvest(&c, &r);
     let most = organs.iter().max_by_key(|o| o.damage.len()).unwrap();
     assert!(most.damage.len() >= 2, "{most:?}");
     assert!(most.damage.windows(2).all(|d| d[0].strength >= d[1].strength));
@@ -221,7 +221,7 @@ fn overlapping_deficiencies_are_all_shown() {
 fn deficiency_shows_in_the_right_leaves() {
     let leaves = |c: &Cultivation| {
         let r = simulate(c);
-        let (g, organs) = crop_graph::build(c, &r.days, r.ber_share);
+        let (g, organs) = crop_graph::at_harvest(c, &r);
         assert_eq!(g.graph.node_count(), organs.len());
         assert!(g.graph.node_weights().all(|n| n.auxin.is_finite()));
         g.graph.node_weights().zip(organs).filter(|(n, _)| n.tissue_type == TissueType::LeafPrimordium).map(|(_, o)| o).collect::<Vec<_>>()
@@ -237,4 +237,39 @@ fn deficiency_shows_in_the_right_leaves() {
         c.fertilizers = vec![];
     }));
     assert!(nitrogen[0].symptom.is_some() && nitrogen[0].health < nitrogen.last().unwrap().health);
+}
+
+#[test]
+fn several_mistakes_give_crossed_symptoms() {
+    // Hard water, feed without potassium and too little water
+    let hard = Water { ph: 7.8, ca: 130.0, mg: 25.0, na: 15.0, hco3: Some(420.0) };
+    let dry = Irrigation { when_dry: false, litres: 1.0, every_days: 2 };
+    let base = |c: &mut Cultivation| {
+        c.medium.volume_l = 5.0;
+        c.water = hard;
+        c.irrigation = dry;
+        c.fertilizers = vec![product("Saletra wapniowa", 0.5, 1)];
+    };
+    let sees = |r: &Report, s| r.predicted.iter().any(|p| p.symptom == s && p.strength > 0.3);
+    let all = report(base);
+    assert!(sees(&all, Symptom::OldLeafEdgesBurnt) && sees(&all, Symptom::YoungLeavesInterveinal) && sees(&all, Symptom::DroughtScorch), "{:?}", all.predicted);
+    assert!(all.overlap.is_some());
+    let (_, organs) = {
+        let c = crop(base);
+        crop_graph::at_harvest(&c, &simulate(&c))
+    };
+    assert!(organs.iter().any(|o| o.damage.len() >= 3), "one leaf shows all three");
+    // The plan deals with the feed, not only with the pot and the water
+    assert!(all.plan.iter().any(|p| p.contains("6-12-36") || p.contains("potas")), "{:?}", all.plan);
+    // Each symptom goes away with its own cause
+    let watered = report(|c| {
+        base(c);
+        c.irrigation = Irrigation::default();
+    });
+    assert!(!sees(&watered, Symptom::DroughtScorch) && sees(&watered, Symptom::OldLeafEdgesBurnt), "{:?}", watered.predicted);
+    let soft = report(|c| {
+        base(c);
+        c.water = Water { ph: 6.0, hco3: Some(30.0), ..hard };
+    });
+    assert!(!sees(&soft, Symptom::YoungLeavesInterveinal) && sees(&soft, Symptom::OldLeafEdgesBurnt), "{:?}", soft.predicted);
 }

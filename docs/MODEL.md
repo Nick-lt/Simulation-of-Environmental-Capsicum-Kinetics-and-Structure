@@ -73,9 +73,9 @@ Ca na g suchej masy.
 
 - **Problemy** wynikają z przebiegu symulacji, a przy każdym podana jest liczba, z
   której wynika.
-- **Objawy** trafiają na właściwe liście. N, P, K i Mg są wycofywane ze starych liści,
-  więc niedobór widać na dole. Ca i Fe nie są ruchliwe, więc brak widać w liściach,
-  które wtedy rosły.
+- **Objawy na liściach** pochodzą z modelu liścia (niżej). Pokazywane są wszystkie, które
+  przekraczają próg widoczności, a nie tylko najsilniejszy. Nasilenie to średnia z czterech
+  najbardziej uszkodzonych liści. Pozostałe objawy (np. opadanie kwiatów) wynikają z problemów.
 - **Porównanie**: każdy objaw jest „zgodny", „niewytłumaczony" (jest na roślinie, a nie
   wynika z podanych warunków, więc szukaj błędu w danych, choroby lub szkodnika) albo
   „niezgłoszony" (model go przewiduje, a Ty go nie widzisz).
@@ -88,28 +88,82 @@ przestrzenny jest schematyczny: 9 węzłów na pędzie głównym, potem rozwidle
 węźle, jak u papryki. Rysowane są najwyżej 72 liście i 36 owoców. Na tym grafie działa
 model kanalizacji auksyny. Wynik auksyny **nie wpływa** na diagnozę.
 
-### Wygląd uszkodzeń
+## Liść od środka
 
-Liść jest **jednym węzłem** grafu: ma jeden bilans składników i jedno nasilenie każdego
-objawu (może mieć kilka naraz). Rozkład uszkodzeń wewnątrz blaszki nie wynika z transportu
-w liściu, tylko z reguł w `static/leaf.js`, liczonych dla każdego punktu blaszki z jego
-odległości od nerwów, brzegu i czubka:
+Kod: `src/canopy.rs` (liście na roślinie) i `src/blade.rs` (wnętrze blaszki). Żaden objaw nie
+ma wpisanego miejsca na liściu ani numeru liścia. Miejsce wynika z ułożenia nerwów i z tego,
+jak dany składnik się porusza. Wszystkie liście i wszystkie składniki liczone są zawsze, więc
+kilka błędów naraz daje objawy nakładające się na tym samym liściu.
 
-| Przyczyna | Wzór na liściu lub owocu |
-|---|---|
-| N | równomierne żółknięcie razem z nerwami, stare liście |
-| P | ciemny, matowy liść, fiolet od nerwów i brzegów |
-| K | żółty brzeg, który zasycha od czubka do środka, potem plamy między nerwami |
-| Mg | żółto między nerwami, szerokie zielone pasy przy nerwach i u nasady |
-| Fe | cienka zielona siatka na żółtym, potem białym tle, młode liście |
-| Ca | młody liść zniekształcony, z postrzępionym martwym brzegiem |
-| zasolenie | sucha końcówka i brzeg z ostrą granicą, bez żółtego pasa |
-| Ca w owocu | plama od czubka: jasnobrązowa obwódka, ciemniejszy środek |
+### Podział między liście
 
-Opisy N, P, K, Mg i Fe, zasolenia oraz zgnilizny są w źródłach poniżej. Wygląd młodych liści
-przy braku Ca oraz szerokość pasów i tempo ich rozrastania to przybliżenie. Źródła różnią się
-co do K (jedno badanie widziało pierwsze objawy na młodych liściach) i koloru zgnilizny (od
-jasnobrązowego po czarny).
+Liście pojawiają się po kolei, w miarę wzrostu powierzchni z modelu uprawy (najwyżej 72; w
+większej koronie jeden zastępuje kilka w tym samym wieku). Każdego dnia:
+
+- światło maleje w głąb korony (`exp(−0,6·LAI)`), a z nim transpiracja liścia,
+- sok z korzeni dzieli się według transpiracji. Część N, P, K, Mg i Fe trafia od razu do
+  miejsc wzrostu, wapń płynie tylko z wodą,
+- rosnące liście i owoce ściągają łykiem N, P, K i Mg z liści dorosłych, tym więcej, im więcej
+  jest tam do oddania. Ca i Fe nie wracają.
+
+Dlatego brak N, P, K, Mg zaczyna się na dole, a brak Ca i Fe na górze. Suma N, P, K i Mg w
+liściach zgadza się z zawartością w modelu uprawy (sprawdza to test).
+
+### Blaszka
+
+Blaszka to siatka 1110 węzłów (ok. 2 × 2 mm): nerw główny, 16 nerwów bocznych, nerw brzeżny i
+miękisz. Kolejność obliczeń każdego dnia:
+
+1. **Woda.** Dopływ do węzła = odpływ + parowanie. Z tego wynika potencjał wody i to, ile soku
+   płynie każdym połączeniem. Na nerwy przypada 67% spadku potencjału (w literaturze 12–74%,
+   średnio ok. połowy).
+2. **Składniki z wodą.** Węzeł pobiera część tego, co obok niego przepływa, reszta płynie dalej.
+   Jeśli tkanka bierze składnik szybciej niż wodę (Fe, Mg), sok ubożeje i pola między nerwami
+   dostają mniej. Jeśli wolniej (sól), sok się zagęszcza i odkłada się na końcu drogi.
+3. **Łyko i wzrost.** Eksport proporcjonalny do lokalnej zawartości ponad minimum, wzrost
+   rozcieńcza zawartość.
+4. **Dyfuzja** między komórkami: szybka dla K, wolniejsza dla N i P, słaba dla Mg, śladowa dla
+   Fe, żadna dla Ca.
+5. **Turgor** = potencjał wody + ciśnienie osmotyczne komórki. Potas z anionami daje większość
+   osmotyki, sól w ścianach komórkowych ją odbiera. Poniżej 0,2 MPa tkanka się starzeje,
+   poniżej 0,05 MPa obumiera.
+6. **Barwniki.** Synteza chlorofilu to iloczyn lokalnej dostępności N, Mg i Fe, więc niedobory
+   się mnożą. Karoteny trzymają się dłużej (stąd żółty), a znikają przy braku Fe (stąd prawie
+   biały). Brak P daje antocyjany. Kolor na ekranie to tylko przeliczenie tych czterech liczb.
+
+### Co wychodzi samo, a co nie
+
+| Przyczyna | Wynik modelu | Zgodność z opisami |
+|---|---|---|
+| N | równomierne blednięcie razem z nerwami, od dołu | dobra |
+| Mg | żółty brzeg i pola między nerwami, zielone pasy przy nerwach, od dołu | dobra |
+| Fe | ostra zielona siatka na żółtym, potem kremowym tle, młode liście | dobra |
+| zasolenie | martwy czubek i brzeg, zielony środek, stare liście | dobra |
+| K | żółknięcie, potem martwica od czubka i między nerwami w stronę brzegu | częściowa: w naturze mocniej trzyma się samego brzegu, a tu przy silnym niedoborze obejmuje też liście w środku korony |
+| przesuszenie | czubek i pola między nerwami | dobra |
+| P | równomiernie ciemny i fioletowy | częściowa: w naturze fiolet jest mocniejszy przy nerwach i od spodu |
+| Ca | obumieranie między nerwami młodych liści | słaba: w naturze pierwszy zamiera brzeg, a liść się skręca |
+
+Test `patterns_vanish_with_their_mechanism` sprawdza, że to skutek transportu: gdy żelazo może
+swobodnie dyfundować, znika zielona siatka, a gdy sól jest pobierana jak woda, znika
+przypalony brzeg.
+
+### Co jest zmierzone, a co dobrane
+
+- **Z literatury:** gromadzenie się soli na końcach strumienia transpiracji, udział nerwów w
+  oporze, przewodność liścia rzędu 10 mmol/m²/s/MPa, grubość warstwy granicznej, wycofywanie
+  N, P, K, Mg i brak wycofywania Ca, Fe.
+- **Dobrane:** pobieranie względem wody i preferencja pochwy nerwu (`TRAITS`), współczynniki
+  dyfuzji (rząd wielkości ze swobodnej dyfuzji × opór plazmodesm), udział składników idących
+  prosto do miejsc wzrostu (`DIRECT`), progi turgoru i tempo obumierania. Dla papryki nie
+  znalazłem pomiarów. Dobrano je tak, by zdrowy liść był zielony, a pojedyncze niedobory
+  przypominały opisy. Miejsce objawu wynika więc z mechanizmu, ale siła i ostrość wzoru z tych liczb.
+- **Hipoteza:** że brzeg przy braku K i przy zasoleniu zamiera z utraty turgoru. Dla soli
+  (hipoteza Oertliego) dane są sprzeczne: ryż ją potwierdza, kukurydza i bawełna nie. Dla K nie
+  znalazłem źródła, które wyjaśnia mechanizm.
+- **Nadal z reguł:** wygląd suchej zgnilizny na owocu, zwijanie i zniekształcenie blaszki w 3D.
+- **Bez sprzężenia zwrotnego:** martwa tkanka liścia nie zmniejsza jeszcze fotosyntezy w modelu
+  uprawy, a wzrost ogranicza tam nadal najsilniejszy niedobór (prawo Liebiga).
 
 ## Założenia bez dobrego źródła
 
@@ -141,3 +195,9 @@ policz okresy osobno.
 - Temperatura i zawiązywanie: [Ontario](https://www.ontario.ca/page/extreme-temperature-effects-tomato-and-pepper-crops), [University of Maryland](https://extension.umd.edu/resource/poor-blossom-and-fruit-set-vegetables)
 - Zakwaszanie przez nawozy: [Kansas State MF1065](https://bookstore.ksre.ksu.edu/pubs/MF1065.pdf)
 - Chelaty żelaza: [HortScience 60(3)](https://journals.ashs.org/view/journals/hortsci/60/3/article-p404.xml)
+- Sól i inne substancje na końcach strumienia wody w liściu: [Canny](https://pubmed.ncbi.nlm.nih.gov/33874453/), [J. Exp. Bot. 62:2233](https://academic.oup.com/jxb/article/62/7/2233/583334), [bor w bananie](https://pubmed.ncbi.nlm.nih.gov/22765264/)
+- Opór wodny liścia: [PMC4528767](https://pmc.ncbi.nlm.nih.gov/articles/PMC4528767), [PMC5291720](https://pmc.ncbi.nlm.nih.gov/articles/PMC5291720), [Scoffoni i Sack 2017](https://sites.lifesci.ucla.edu/eeb-sacklab/wp-content/uploads/sites/71/2017/12/ScoffoniSack_2017_JXB.pdf)
+- Hipoteza Oertliego: [ryż, za](https://core.ac.uk/works/4079964), [kukurydza i bawełna, przeciw](https://agris.fao.org/search/en/records/65e01db763b8185d9cb168c1)
+- Żelazo w liściu: [PMC3895801](https://pmc.ncbi.nlm.nih.gov/articles/PMC3895801), [Frontiers 2014](https://www.frontiersin.org/articles/10.3389/fpls.2014.00002/full)
+- Wycofywanie składników ze starych liści: [Maillard i in. 2015](https://pmc.ncbi.nlm.nih.gov/articles/PMC4429656), [UF/IFAS HS1373](https://edis.ifas.ufl.edu/publication/HS1373/pdf)
+- Dyfuzja między komórkami: [Liesche i Schulz 2013](https://pmc.ncbi.nlm.nih.gov/articles/PMC3685819)

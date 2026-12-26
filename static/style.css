@@ -94,6 +94,11 @@ td.n, th.n { text-align: right; white-space: nowrap; }
 .closeup > div:last-child { flex: 1; min-width: 240px; }
 .closeup p { margin: 8px 0 0; }
 .closeup .picture { width: 170px; display: flex; justify-content: center; }
+.closeup .field select { width: auto; }
+.legend { font-size: .85rem; }
+.legend .scale { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+.legend i { height: 10px; width: 140px; border-radius: 2px; background: linear-gradient(90deg, rgb(204 227 253), rgb(14 61 126)); }
+.legend output { display: block; color: var(--muted); }
 .closeup canvas { height: 240px; max-width: 100%; object-fit: contain; }
 #symptoms .check { align-items: center; }
 #symptoms .check input { margin: 0; }

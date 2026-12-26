@@ -1,15 +1,15 @@
-// What damage looks like inside one leaf or fruit.
+// Pictures of leaves and fruits.
 //
-// The crop model knows how badly each organ is affected by each deficiency; here that is
-// spread over the blade. A point is given by t (0 = petiole, 1 = tip) and s (-1..1 =
-// left..right margin). See "Wygląd uszkodzeń" in docs/MODEL.md.
+// Leaves: the server computes pigments and dead tissue in every node of the blade
+// (src/blade.rs); here they only become colours. Fruits: the model gives the extent of
+// blossom-end rot, its look is drawn by rule. See docs/MODEL.md.
 'use strict';
 
 const mix = (a, b, k) => { k = Math.min(Math.max(k, 0), 1); return [0, 1, 2].map(i => a[i] + (b[i] - a[i]) * k); };
 const step = (lo, hi, x) => { const k = Math.min(Math.max((x - lo) / (hi - lo), 0), 1); return k * k * (3 - 2 * k); };
 
 const GREEN = [46, 128, 58], VEIN = [120, 172, 98], YELLOW = [226, 210, 78], PALE = [240, 236, 170];
-const PURPLE = [104, 52, 112], DARK_GREEN = [24, 74, 56], BROWN = [116, 70, 32], TAN = [176, 138, 88];
+const PURPLE = [104, 52, 112], PURPLE_GREEN = [78, 50, 92], BROWN = [116, 70, 32], TAN = [176, 138, 88];
 
 /** Smooth noise, 0..1 */
 function noise(x, y, seed) {
@@ -18,61 +18,53 @@ function noise(x, y, seed) {
   return (h(i, j) * (1 - u) + h(i + 1, j) * u) * (1 - v) + (h(i, j + 1) * (1 - u) + h(i + 1, j + 1) * u) * v;
 }
 
-/** Half the blade width at t, relative to blade length */
+/** Half the blade width at t, relative to blade length; the same as in src/blade.rs */
 const halfWidth = t => 0.27 * Math.sin(Math.PI * Math.pow(t, 0.8));
 
-/** Colour [r, g, b] of a point of a leaf; damage: {symptom: strength 0..1} */
-function leafColour(t, s, damage, seed) {
-  const d = k => damage[k] || 0;
-  const a = Math.abs(s), w = halfWidth(t);
-  const n = noise(t * 9, s * 4 + 7, seed), fine = noise(t * 34, s * 13 + 40, seed);
-  // Distance to the midrib and to the nearest side vein, which run towards the tip
-  const phase = (t - 0.24 * a) * 8 + (s < 0 ? 0.35 : 0);
-  const side = Math.abs(phase - Math.round(phase)) / 8;
-  const near = width => Math.max(1 - step(width * 0.4, width, a * w), (1 - step(width * 0.3, width * 0.8, side)) * (1 - 0.4 * a));
-  // Distance to the margin; damage by the transpiration stream starts at the tip
-  const margin = Math.min((1 - a) * w, (1 - t) * 0.5) / (0.3 + 0.9 * t) + (n - 0.5) * 0.035;
+// Grid of the leaf model: `at[row][column]` = node, or undefined outside the blade
+const blade = { rows: 0, columns: 0, at: [], vein: [], size: 0 };
 
-  let c = mix(GREEN, [38, 108, 48], fine * 0.5);
-  c = mix(c, VEIN, 0.75 * near(0.012));
+function setBlade({ cell, vein }) {
+  blade.rows = Math.max(...cell.map(c => c[0])) + 1;
+  blade.columns = Math.max(...cell.map(c => c[1])) + 1;
+  blade.at = Array.from({ length: blade.rows }, () => []);
+  cell.forEach(([r, c], i) => { blade.at[r][c] = i; });
+  blade.vein = vein;
+  blade.size = cell.length;
+}
 
-  // N: the whole blade fades evenly, veins included
-  c = mix(c, YELLOW, d('old_leaves_yellow') * (0.8 + 0.3 * t));
-  // Mg: yellow between the veins, broad green bands along them and a green base
-  const mg = d('old_leaves_interveinal');
-  c = mix(c, YELLOW, 1.25 * mg * (1 - near(0.042)) * step(0.02, 0.3, t + 0.15 * a));
-  c = mix(c, BROWN, step(0.68, 0.78, n) * step(0.75, 1, mg) * (1 - near(0.05)));
-  // Fe: fine green net on a yellow, finally almost white blade
-  const fe = d('young_leaves_interveinal');
-  c = mix(c, mix(YELLOW, PALE, step(0.4, 1, fe)), 1.2 * fe * (1 - near(0.016) * (1 - 0.6 * step(0.7, 1, fe))));
-  // P: dull dark green, purple spreading from veins and margins
-  const p = d('purple_leaves');
-  c = mix(c, DARK_GREEN, 0.9 * p);
-  c = mix(c, PURPLE, p * (0.35 + 0.65 * Math.max(near(0.035), 1 - step(0, 0.08, margin), n * 0.8)));
-  // K: yellow margin that dies from the edge inwards, later spots between the veins
-  const k = d('old_leaf_edges_burnt');
-  if (k > 0) {
-    const yellow = 0.05 + 0.16 * k, dead = 0.12 * step(0.2, 1, k);
-    c = mix(c, YELLOW, (1 - step(yellow * 0.5, yellow, margin)) * Math.min(1, 2.5 * k));
-    c = mix(c, YELLOW, 0.7 * step(0.52, 0.62, n) * step(0.4, 0.9, k) * (1 - near(0.03)));
-    c = mix(c, BROWN, step(0.64, 0.7, n) * step(0.5, 0.9, k) * (1 - near(0.03)));
-    if (dead > 0) c = mix(c, mix(BROWN, TAN, fine * 0.5), 1 - step(dead * 0.85, dead, margin));
+/** Nodes around a point (t along, x across, relative to the length) with their weights */
+function nodesNear(t, x) {
+  const r = t * blade.rows - 0.5, c = x * blade.rows + (blade.columns - 1) / 2;
+  const r0 = Math.floor(r), c0 = Math.floor(c), near = [];
+  let sum = 0;
+  for (const [i, j] of [[r0, c0], [r0 + 1, c0], [r0, c0 + 1], [r0 + 1, c0 + 1]]) {
+    const node = blade.at[i]?.[j], w = (1 - Math.abs(r - i)) * (1 - Math.abs(c - j));
+    if (node !== undefined && w > 0) { near.push([node, w]); sum += w; }
   }
-  // Salt: tip and edge scorched with a sharp border and hardly any yellow
-  const salt = d('leaf_tip_burn_salt_crust');
-  if (salt > 0) {
-    const dead = 0.11 * salt;
-    c = mix(c, [82, 48, 26], 1 - step(dead, dead + 0.012, margin));
-    c = mix(c, TAN, 1 - step(dead * 0.8, dead * 0.9, margin));
-  }
-  // Ca: pale young blade with ragged dead margins (the shape is distorted as well)
-  const ca = d('young_leaves_deformed');
-  if (ca > 0) {
-    c = mix(c, [150, 178, 92], 0.6 * ca);
-    c = mix(c, BROWN, 1 - step(0.8, 1, margin / (ca * 0.13 * (0.3 + 1.4 * fine))));
-  }
-  // Wilting only dulls the colour; the droop is in the shape
-  return mix(c, [122, 132, 96], 0.45 * Math.max(d('wilting'), d('wilting_wet_soil')));
+  if (sum > 1e-3) return near.map(([node, w]) => [node, w / sum]);
+  // Just outside the grid: the nearest node towards the midrib
+  const row = blade.at[Math.min(Math.max(Math.round(r), 0), blade.rows - 1)], mid = (blade.columns - 1) / 2;
+  for (let j = Math.round(c); j !== mid; j += Math.sign(mid - j)) if (row[j] !== undefined) return [[row[j], 1]];
+  return [[row[mid], 1]];
+}
+
+/** Chlorophyll, carotenoids, anthocyanin and dead tissue of every node, 0..15 */
+const decodeTissue = code => Uint8Array.from(code, c => parseInt(c, 16));
+
+/** Colour of a point of a leaf. It depends only on what the tissue there contains. */
+function leafColour(t, x, tissue, seed) {
+  const near = nodesNear(t, x);
+  const value = k => near.reduce((v, [node, w]) => v + w * tissue[k * blade.size + node] / 15, 0);
+  const vein = near.reduce((v, [node, w]) => v + w * blade.vein[node], 0);
+  const chlorophyll = value(0), fine = noise(t * 34, x * 50 + 40, seed);
+  let c = mix(PALE, YELLOW, value(1));
+  c = mix(c, mix(GREEN, [38, 108, 48], fine * 0.5), Math.pow(chlorophyll, 0.8));
+  c = mix(c, chlorophyll > 0.5 ? PURPLE_GREEN : PURPLE, 0.8 * value(2));
+  c = mix(c, VEIN, 0.4 * vein);
+  const dead = value(3);
+  c = mix(c, mix(BROWN, TAN, fine * 0.5), 1.15 * dead);
+  return mix(c, TAN, 0.4 * vein * dead);
 }
 
 /** Colour of a fruit; t: 0 = stalk, 1 = blossom end; angle in radians */
@@ -103,29 +95,38 @@ function paint(w, h, colour) {
   return canvas;
 }
 
-/** Flat picture of a leaf (tip up) or fruit (blossom end down), h pixels high */
-function drawOrgan(kind, damage, h, seed = 1, aspect = 0.25) {
-  if (kind === 'fruit') {
-    return paint(Math.round(h * Math.max(aspect, 0.2)), h, (x, y) => {
-      const r = fruitProfile(y, aspect > 0.6), s = (x * 2 - 1) / Math.max(r, 1e-6);
-      if (Math.abs(s) > 1) return null;
-      return fruitColour(y, Math.asin(s), damage, seed).map(v => v * (0.65 + 0.35 * Math.sqrt(1 - s * s)));
-    });
-  }
-  const deform = damage.young_leaves_deformed || 0;
-  return paint(Math.round(h * 0.62), h, (x, y) => {
-    const t = 1 - y, across = (x - 0.5) * 0.62 - deform * 0.05 * Math.sin(t * 7);
-    const w = halfWidth(t) * (1 - deform * (0.2 + 0.25 * noise(t * 7, across > 0 ? 3 : 9, seed)));
-    return Math.abs(across) <= w ? leafColour(t, across / w, damage, seed) : null;
+/** Flat picture of a leaf (tip up), h pixels high; colour(t, x) */
+const drawBlade = (h, colour) => paint(Math.round(h * 0.56), h, (px, py) => {
+  const t = 1 - py, x = (px - 0.5) * 0.56;
+  return Math.abs(x) <= halfWidth(t) ? colour(t, x) : null;
+});
+function drawLeaf(code, h, seed = 1) {
+  const tissue = decodeTissue(code);
+  return drawBlade(h, (t, x) => leafColour(t, x, tissue, seed));
+}
+
+/** Map of one quantity inside a leaf: light = little, dark = much */
+function drawLeafMap(values, min, max, h) {
+  return drawBlade(h, (t, x) => {
+    const v = nodesNear(t, x).reduce((s, [node, w]) => s + w * values[node], 0);
+    return mix(MAP_LOW, MAP_HIGH, (v - min) / Math.max(max - min, 1e-9));
   });
 }
+const MAP_LOW = [204, 227, 253], MAP_HIGH = [14, 61, 126];
+
+/** Flat picture of a fruit (blossom end down), h pixels high */
+const drawFruit = (damage, h, seed = 1, aspect = 0.25) => paint(Math.round(h * Math.max(aspect, 0.2)), h, (x, y) => {
+  const r = fruitProfile(y, aspect > 0.6), s = (x * 2 - 1) / Math.max(r, 1e-6);
+  if (Math.abs(s) > 1) return null;
+  return fruitColour(y, Math.asin(s), damage, seed).map(v => v * (0.65 + 0.35 * Math.sqrt(1 - s * s)));
+});
 
 /** Fruit radius along its length, relative to the largest one */
 const fruitProfile = (t, blunt) => blunt
   ? Math.min(1, Math.sqrt(Math.max(0, 1 - Math.pow(Math.abs(t * 2 - 1), 5)))) * (1 - 0.2 * t)
   : Math.sqrt(Math.min(1, t * 12)) * Math.pow(1 - t, 0.45) * (0.95 + 0.1 * t);
 
-/** How each kind of damage can be told from similar ones */
+/** How each kind of damage looks on a real plant and how it can be told from similar ones */
 const LOOK = {
   old_leaves_yellow: 'Brak azotu. Cały liść blednie równo, razem z nerwami. Brzegi nie zasychają. Zaczyna się od dołu rośliny.',
   old_leaves_interveinal: 'Brak magnezu. Żółkną pola między nerwami, a wzdłuż nerwów i u nasady zostają szerokie zielone pasy. Stare liście.',
@@ -134,6 +135,7 @@ const LOOK = {
   young_leaves_deformed: 'Brak wapnia. Młody liść pofalowany i skręcony, z postrzępionym, zaschniętym brzegiem.',
   purple_leaves: 'Brak fosforu. Liść ciemny i matowy, fiolet idzie od nerwów i brzegów, najmocniej od spodu.',
   leaf_tip_burn_salt_crust: 'Zasolenie. Zaschnięta końcówka i wąski brzeg, z ostrą granicą i prawie bez żółtego pasa. Tym różni się od braku potasu.',
+  drought_scorch: 'Po przesuszeniu. Zasychają końcówka i pola między nerwami, bo tam woda dociera na końcu. Uszkodzenia zostają także po podlaniu.',
   wilting: 'Liść zwisa i matowieje, ale nie zmienia wyraźnie koloru.',
   wilting_wet_soil: 'Liść zwisa mimo mokrego podłoża, bo korzeniom brakuje tlenu.',
   blossom_end_rot: 'Brak wapnia w owocu. Zapadnięta plama przy czubku owocu: jasnobrązowa obwódka, ciemniejszy środek. Oparzenie słoneczne jest białe i leży od strony słońca.',

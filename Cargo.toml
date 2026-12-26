@@ -20,6 +20,10 @@ axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.5", features = ["cors", "fs"] }
 
+# The leaf model is ten times slower without optimization
+[profile.dev]
+opt-level = 1
+
 [[bin]]
 name = "capsicum-fspm"
 path = "src/main.rs"

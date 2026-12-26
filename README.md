@@ -4,7 +4,9 @@ Simulates one pepper (*Capsicum*) plant in Rust. Two models share one plant grap
 
 - **Crop diagnosis** (real units): enter your light, water, soil, fertilizer and climate, get the
   limiting factors, the symptoms to expect, a comparison with what you see on your plant, and
-  what each change would do. The interface is in Polish. Equations, sources, assumptions and limits:
+  what each change would do. Leaf damage is not drawn by rule: water and nutrients flow through
+  the veins of every leaf, and chlorosis or scorch appears where they run short or pile up, so
+  several mistakes give overlapping symptoms. The interface is in Polish. Equations, sources, assumptions and limits:
   [docs/MODEL.md](docs/MODEL.md) (Polish).
 - **Auxin lab** (model units): how auxin flow organises itself into vascular strands by positive
   feedback (canalization), in fixed or growing shoots and roots.
@@ -57,6 +59,8 @@ cargo run --release --bin capsicum-visualize -- plot-metrics --input ./out/metri
 src/
 ├── crop.rs           Daily light, water, nutrient, pH and growth balance (real units)
 ├── diagnosis.rs      Issues, symptoms, comparison with the real plant, what-if plan
+├── canopy.rs         Leaves as individuals: light, sap and phloem of each one
+├── blade.rs          Inside a leaf: water, nutrients, salt, turgor, pigments in ~1100 nodes
 ├── crop_graph.rs     Simulated crop → plant graph with organ health
 ├── graph.rs          PlantGraph, TissueNode, TransportEdge, SimulationParams
 ├── simulation.rs     Auxin fluxes, RK4 integration, canalization index
@@ -81,6 +85,7 @@ tests/                cultivation (chemistry, diagnosis), regressions (auxin eng
 |---|---|
 | `GET /api/catalog` | Default cultivation, fertilizer types, symptoms |
 | `POST /api/diagnose` | Cultivation JSON → report, daily values, plant snapshots |
+| `POST /api/leaf` | `{cultivation, day, leaf}` → maps of nutrients, salt and water inside one leaf |
 | `GET /api/presets` | Presets of the auxin lab |
 | `POST /api/simulate/run`, `/api/simulate/grow` | Auxin simulations |
 

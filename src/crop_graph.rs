@@ -2,10 +2,10 @@
 //! a `PlantGraph` (roots, stem, forks, leaves, fruits) with organ-level health, and
 //! runs the auxin model on it so that vascular strands reflect the plant's condition.
 //!
-//! Which organ shows a deficiency follows from nutrient mobility: N, P, K and Mg are
-//! moved out of old leaves; Ca and Fe are not, so each leaf keeps what was available
-//! while it expanded.
+//! Leaves and their damage come from the canopy and blade models (`canopy.rs`, `blade.rs`).
 
+use crate::blade::Leaf;
+use crate::canopy::Canopy;
 use crate::crop::*;
 use crate::diagnosis::Symptom;
 use crate::feedback::FeedbackFunction;
@@ -35,33 +35,38 @@ pub struct OrganView {
     pub size_cm: f64,
     /// Fruit width (cm), 0 for other organs
     pub width_cm: f64,
+    /// Number of the leaf in the canopy, oldest = 0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<usize>,
+    /// Colours of the blade, see `tissue_code`
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tissue: String,
 }
 
 /// Nodes on the main stem before the first fork
 const MAIN_NODES: usize = 9;
-/// Leaves drawn at most; larger canopies get larger leaves instead
-const MAX_LEAVES: usize = 72;
 const MAX_FRUITS: usize = 36;
 const GOLDEN_ANGLE: f64 = 2.399_963;
 
-/// Days a leaf needs to expand; its Ca and Fe are settled by then
-const EXPANSION_DAYS: usize = 7;
+/// Plant at harvest
+pub fn at_harvest(c: &Cultivation, r: &CropResult) -> (PlantGraph, Vec<OrganView>) {
+    let canopy = Canopy::new(c, &r.days);
+    let leaves = canopy.grow(&[r.last().day]).remove(0);
+    build(c, r.last(), &canopy, &leaves, r.ber_share)
+}
 
-/// Plant on the last of `days`, which must be the crop's history from its first day
-pub fn build(c: &Cultivation, days: &[Day], ber_share: f64) -> (PlantGraph, Vec<OrganView>) {
-    let day = days.last().expect("at least one simulated day");
+/// Plant on one day, with the `leaves` that `canopy` had grown by then
+pub fn build(c: &Cultivation, day: &Day, canopy: &Canopy, leaves: &[Leaf], ber_share: f64) -> (PlantGraph, Vec<OrganView>) {
     let params = SimulationParams::default_canalization().with_dt(0.02).with_total_time(10.0);
     let mut b = Builder { g: PlantGraph::new(params), views: vec![] };
 
-    let (typical_leaf_m2, fruit_g, fruit_cm, fruit_width) = match c.plant.kind {
-        PepperType::Bell => (0.0080, 160.0, 9.0, 7.5),
-        PepperType::AnnuumChili => (0.0045, 15.0, 8.0, 2.0),
-        PepperType::Chinense => (0.0060, 10.0, 4.0, 3.0),
-        PepperType::Baccatum => (0.0055, 12.0, 6.0, 3.0),
-        PepperType::Frutescens => (0.0030, 2.0, 3.0, 0.8),
+    let (fruit_g, fruit_cm, fruit_width) = match c.plant.kind {
+        PepperType::Bell => (160.0, 9.0, 7.5),
+        PepperType::AnnuumChili => (15.0, 8.0, 2.0),
+        PepperType::Chinense => (10.0, 4.0, 3.0),
+        PepperType::Baccatum => (12.0, 6.0, 3.0),
+        PepperType::Frutescens => (2.0, 3.0, 0.8),
     };
-    let leaves = ((day.leaf_area_m2 / typical_leaf_m2).round() as usize).clamp(2, MAX_LEAVES);
-    let leaf_cm = (day.leaf_area_m2 / leaves as f64 / 0.6).sqrt() * 100.0;
     // Internodes stretch in weak light and shorten when the plant is starved
     let etiolation = (1.0 + (12.0 - c.light.dli()).max(0.0) / 12.0).min(1.8);
     let (stem_internode, crown_internode) = (3.2 * etiolation, 8.0 * etiolation);
@@ -81,38 +86,36 @@ pub fn build(c: &Cultivation, days: &[Day], ber_share: f64) -> (PlantGraph, Vec<
     // Shoot: a straight stem, then a fork at every node, oldest nodes first
     let mut tips: std::collections::VecDeque<(NodeIndex, [f64; 3], usize)> = [(collar, [0.0, 0.0, 1.0], 0)].into();
     let mut forks = vec![];
-    let shape = |rank: usize| rank as f64 / (leaves - 1) as f64; // 0 = oldest, 1 = youngest
-    for rank in 0..leaves {
+    for (rank, leaf) in leaves.iter().enumerate() {
         let (below, dir, order) = tips.pop_front().expect("every node leaves at least one tip");
         let p = b.g.graph[below].position;
         let len = if order == 0 { stem_internode } else { crown_internode * 0.85f64.powi(order as i32 - 1) };
-        // Leaves appear in proportion to leaf area
-        let area = day.leaf_area_m2 * (rank + 1) as f64 / leaves as f64;
-        let formed = days.iter().position(|d| d.leaf_area_m2 >= area).unwrap_or(days.len() - 1);
-        let expanded = &days[(formed + EXPANSION_DAYS).min(days.len() - 1)];
+        let today = canopy.leaves[rank].on(day.day);
         let node = b.organ("węzeł", TissueType::Internode, [0, 1, 2].map(|k| p[k] + dir[k] * len), 1.0, vec![], 0.0);
         b.g.graph[node].branch_order = order;
         b.link(node, below);
 
         let azimuth = rank as f64 * GOLDEN_ANGLE;
-        let damage = leaf_damage(day, expanded, shape(rank));
+        let damage = leaf_damage(day, leaf);
         let droop = -0.6 * (1.0 - day.water_factor * day.root_factor) + 0.25;
         let q = b.g.graph[node].position;
-        // Young leaves are still expanding
-        let size = leaf_cm * (1.15 - 0.6 * shape(rank).powi(4));
-        let leaf = b.organ(
+        let size = today.length * 100.0;
+        let organ = b.organ(
             &format!("liść {}", rank + 1),
             TissueType::LeafPrimordium,
             [q[0] + azimuth.cos() * size * 0.6, q[1] + azimuth.sin() * size * 0.6, q[2] + droop * size * 0.6],
-            1.0 - damage.first().map_or(0.0, |d| d.strength),
+            damage.iter().map(|d| 1.0 - d.strength).product(),
             damage,
             size,
         );
-        let l = &mut b.g.graph[leaf];
+        let view = &mut b.views[organ.index()];
+        view.leaf = Some(rank);
+        view.tissue = tissue_code(leaf);
+        let l = &mut b.g.graph[organ];
         l.leaf_area = 1.0;
-        l.stage = if shape(rank) > 0.85 { OrganStage::Expanding } else { OrganStage::Mature };
-        l.production_rate = if shape(rank) > 0.85 { 0.3 } else { 0.05 };
-        b.link(leaf, node);
+        l.stage = if today.expanding { OrganStage::Expanding } else { OrganStage::Mature };
+        l.production_rate = if today.expanding { 0.3 } else { 0.05 };
+        b.link(organ, node);
 
         if rank + 1 < MAIN_NODES {
             tips.push_back((node, dir, order));
@@ -183,7 +186,7 @@ struct Builder {
 
 impl Builder {
     fn organ(&mut self, label: &str, t: TissueType, p: [f64; 3], health: f64, damage: Vec<Damage>, size_cm: f64) -> NodeIndex {
-        self.views.push(OrganView { health, symptom: damage.first().map(|d| d.symptom), damage, size_cm, width_cm: 0.0 });
+        self.views.push(OrganView { health, symptom: damage.first().map(|d| d.symptom), damage, size_cm, width_cm: 0.0, leaf: None, tissue: String::new() });
         self.g.add_node(TissueNode::new(label, t, p).with_auxin(0.1))
     }
 
@@ -196,23 +199,24 @@ impl Builder {
 }
 
 /// Damage weaker than this is not visible
-const VISIBLE: f64 = 0.15;
+pub const VISIBLE: f64 = 0.15;
 
-/// Symptoms of a leaf by its age rank (0 = oldest, 1 = youngest) and the day it expanded
-fn leaf_damage(day: &Day, expanded: &Day, rank: f64) -> Vec<Damage> {
-    let lack = |i: usize| 1.0 - day.nutrient_factor[i];
-    let old = |x: f64| (1.6 * x - rank).max(0.0);
-    let fixed = |i: usize| 1.0 - expanded.nutrient_factor[i];
+/// Everything that can be seen on a leaf, strongest first
+pub fn leaf_damage(day: &Day, leaf: &Leaf) -> Vec<Damage> {
+    let s = leaf.signs();
+    let wet = day.water_mean > 1.0;
+    // Roots without oxygen also make leaves droop through ethylene, at full turgor
+    let droop = if wet { 0.8 * (1.0 - day.root_factor) } else { 0.0 };
     let damage = [
-        (old(lack(N)), Symptom::OldLeavesYellow),
-        (old(lack(P)), Symptom::PurpleLeaves),
-        (old(lack(K)), Symptom::OldLeafEdgesBurnt),
-        (old(lack(MG)), Symptom::OldLeavesInterveinal),
-        (fixed(CA), Symptom::YoungLeavesDeformed),
-        (fixed(FE), Symptom::YoungLeavesInterveinal),
-        (old(1.0 - day.salt_factor), Symptom::LeafTipBurnSaltCrust),
-        (0.8 * (1.0 - day.water_factor), Symptom::Wilting),
-        (0.8 * (1.0 - day.root_factor), Symptom::WiltingWetSoil),
+        (s.lack[N], Symptom::OldLeavesYellow),
+        (s.lack[P], Symptom::PurpleLeaves),
+        (s.lack[K], Symptom::OldLeafEdgesBurnt),
+        (s.lack[MG], Symptom::OldLeavesInterveinal),
+        (s.lack[CA], Symptom::YoungLeavesDeformed),
+        (s.lack[FE], Symptom::YoungLeavesInterveinal),
+        (s.salt, Symptom::LeafTipBurnSaltCrust),
+        (s.drought, Symptom::DroughtScorch),
+        (s.wilting.max(droop), if wet { Symptom::WiltingWetSoil } else { Symptom::Wilting }),
     ];
     let mut visible: Vec<Damage> = damage
         .into_iter()
@@ -221,4 +225,13 @@ fn leaf_damage(day: &Day, expanded: &Day, rank: f64) -> Vec<Damage> {
         .collect();
     visible.sort_by(|a, b| b.strength.total_cmp(&a.strength));
     visible
+}
+
+/// Colours of a blade: chlorophyll, carotenoids, anthocyanin and dead tissue, each as one
+/// hexadecimal digit per node (f = as much as a healthy leaf, or 100%)
+pub fn tissue_code(leaf: &Leaf) -> String {
+    let n = leaf.chlorophyll.len();
+    let digit = |x: f64| char::from_digit((x.clamp(0.0, 1.0) * 15.0).round() as u32, 16).expect("0-15");
+    let pigments = [&leaf.chlorophyll, &leaf.carotenoids, &leaf.anthocyanin];
+    pigments.iter().flat_map(|p| p.iter().map(|&x| digit(x))).chain((0..n).map(|i| digit(leaf.dead_total(i)))).collect()
 }

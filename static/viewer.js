@@ -121,7 +121,7 @@ function connections(graph) {
 function leafGeometry(length, damage, seed) {
   const n = 16, m = 8, pos = [], uv = [], idx = [];
   const deform = damage.young_leaves_deformed || 0, wilt = Math.max(damage.wilting || 0, damage.wilting_wet_soil || 0);
-  const curl = Math.max(damage.old_leaf_edges_burnt || 0, damage.leaf_tip_burn_salt_crust || 0);
+  const curl = Math.max(damage.old_leaf_edges_burnt || 0, damage.leaf_tip_burn_salt_crust || 0, damage.drought_scorch || 0);
   for (let i = 0; i <= n; i++) for (let j = 0; j <= m; j++) {
     const t = i / n, s = j / m * 2 - 1, w = halfWidth(t) * (1 - 0.35 * deform);
     const y = -(0.18 + 0.5 * wilt) * t * t + 0.25 * w * Math.abs(s) * (1 - wilt)
@@ -141,14 +141,15 @@ function leafGeometry(length, damage, seed) {
   return g;
 }
 
-// Leaves with nearly the same damage share a texture
 const textures = new Map();
 
-function organTexture(kind, damage, seed) {
-  const key = `${kind}${seed}${Object.entries(damage).map(([k, v]) => k + Math.round(v * 20))}`;
+function organTexture(organ, seed) {
+  const damage = damageMap(organ);
+  const key = seed + (organ.tissue || Object.entries(damage).map(([k, v]) => k + Math.round(v * 20)).join());
   if (!textures.has(key)) {
-    const canvas = kind === 'leaf'
-      ? paint(64, 128, (x, y) => leafColour(1 - y, x * 2 - 1, damage, seed))
+    const tissue = organ.tissue && decodeTissue(organ.tissue);
+    const canvas = tissue
+      ? paint(48, 96, (x, y) => leafColour(1 - y, (x * 2 - 1) * halfWidth(1 - y), tissue, seed))
       : paint(64, 64, (x, y) => fruitColour(y, x * 2 * Math.PI, damage, seed));
     textures.set(key, new THREE.CanvasTexture(canvas));
   }
@@ -192,7 +193,7 @@ function cropModel(snapshot, mode, symptomLabels) {
     let mesh;
     if (n.tissue_type === 'LeafPrimordium') {
       const damage = damageMap(o), seed = seedOf(i);
-      const skin = mode === 'auxin' ? matte(byAuxin(i)) : matte(0xffffff, { map: organTexture('leaf', damage, seed) });
+      const skin = mode === 'auxin' ? matte(byAuxin(i)) : matte(0xffffff, { map: organTexture(o, seed) });
       skin.side = THREE.DoubleSide;
       mesh = new THREE.Mesh(leafGeometry(o.size_cm, damage, seed), skin);
       const from = vec(nodes[parent.get(i)].pos);
@@ -202,7 +203,7 @@ function cropModel(snapshot, mode, symptomLabels) {
       const blunt = o.width_cm > 0.6 * o.size_cm, outline = [];
       // From the blossom end up, so that texture v = 0 is the bottom
       for (let k = 0; k <= 16; k++) outline.push(new THREE.Vector2(fruitProfile(1 - k / 16, blunt) * o.width_cm / 2, (k / 16 - 0.5) * o.size_cm));
-      const skin = mode === 'auxin' ? matte(byAuxin(i)) : matte(0xffffff, { map: organTexture('fruit', damageMap(o), seedOf(i)), roughness: 0.35 });
+      const skin = mode === 'auxin' ? matte(byAuxin(i)) : matte(0xffffff, { map: organTexture(o, seedOf(i)), roughness: 0.35 });
       mesh = new THREE.Mesh(new THREE.LatheGeometry(outline, 20), skin);
       mesh.position.copy(p);
     } else if (n.tissue_type === 'Meristem') {
