@@ -394,6 +394,8 @@ pub struct Snapshot {
     pub day: u32,
     pub graph: Graph3D,
     pub organs: Vec<crate::crop_graph::OrganView>,
+    pub roots: crate::roots::RootView,
+    pub root_damage: Vec<crate::crop_graph::Damage>,
 }
 
 #[derive(Debug, Serialize)]
@@ -406,14 +408,16 @@ pub struct DiagnoseResponse {
 fn run_diagnosis(c: crate::crop::Cultivation) -> Result<DiagnoseResponse, String> {
     let mut wanted: Vec<u32> = (1..=SNAPSHOTS).map(|i| i * c.days / SNAPSHOTS).filter(|&d| d > 0).collect();
     wanted.dedup();
-    let crate::diagnosis::Examination { report, canopy, leaves } = crate::diagnosis::examine(&c, &wanted)?;
+    let crate::diagnosis::Examination { report, canopy, leaves, roots } = crate::diagnosis::examine(&c, &wanted)?;
     let snapshots = wanted
         .iter()
         .zip(&leaves)
-        .map(|(&day, leaves)| {
+        .zip(roots)
+        .map(|((&day, leaves), roots)| {
             let today = &report.result.days[day as usize - 1];
             let (graph, organs) = crate::crop_graph::build(&c, today, &canopy, leaves, report.result.ber_share);
-            Snapshot { day, graph: extract_graph_3d(&graph), organs }
+            let root_damage = crate::crop_graph::root_damage(&today.roots, c.medium.in_ground);
+            Snapshot { day, graph: extract_graph_3d(&graph), organs, roots, root_damage }
         })
         .collect();
     Ok(DiagnoseResponse { report, snapshots })

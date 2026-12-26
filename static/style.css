@@ -95,6 +95,11 @@ td.n, th.n { text-align: right; white-space: nowrap; }
 .closeup p { margin: 8px 0 0; }
 .closeup .picture { width: 170px; display: flex; justify-content: center; }
 .closeup .field select { width: auto; }
+#root-zone { align-items: flex-start; }
+#root-zone .picture { width: 300px; max-width: 100%; }
+#root-zone canvas { height: auto; width: 100%; max-height: 420px; }
+.swatches { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.swatch { display: inline-block; width: 18px; height: 8px; margin-right: 6px; border-radius: 2px; border: 1px solid var(--muted); }
 .legend { font-size: .85rem; }
 .legend .scale { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
 .legend i { height: 10px; width: 140px; border-radius: 2px; background: linear-gradient(90deg, rgb(204 227 253), rgb(14 61 126)); }

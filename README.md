@@ -6,7 +6,9 @@ Simulates one pepper (*Capsicum*) plant in Rust. Two models share one plant grap
   limiting factors, the symptoms to expect, a comparison with what you see on your plant, and
   what each change would do. Leaf damage is not drawn by rule: water and nutrients flow through
   the veins of every leaf, and chlorosis or scorch appears where they run short or pile up, so
-  several mistakes give overlapping symptoms. The interface is in Polish. Equations, sources, assumptions and limits:
+  several mistakes give overlapping symptoms. Roots grow through layers of medium with their own
+  water, oxygen and salt, and rot, dry out, burn or circle the pot where conditions make them.
+  The interface is in Polish. Equations, sources, assumptions and limits:
   [docs/MODEL.md](docs/MODEL.md) (Polish).
 - **Auxin lab** (model units): how auxin flow organises itself into vascular strands by positive
   feedback (canalization), in fixed or growing shoots and roots.
@@ -59,6 +61,7 @@ cargo run --release --bin capsicum-visualize -- plot-metrics --input ./out/metri
 src/
 ├── crop.rs           Daily light, water, nutrient, pH and growth balance (real units)
 ├── diagnosis.rs      Issues, symptoms, comparison with the real plant, what-if plan
+├── roots.rs          Root zone: water, salt, oxygen in 10 layers and a growing root network
 ├── canopy.rs         Leaves as individuals: light, sap and phloem of each one
 ├── blade.rs          Inside a leaf: water, nutrients, salt, turgor, pigments in ~1100 nodes
 ├── crop_graph.rs     Simulated crop → plant graph with organ health

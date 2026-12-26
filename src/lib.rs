@@ -12,6 +12,7 @@ pub mod nutrients;
 pub mod stress;
 pub mod blade;
 pub mod canopy;
+pub mod roots;
 pub mod crop;
 pub mod crop_graph;
 pub mod diagnosis;

@@ -139,4 +139,9 @@ const LOOK = {
   wilting: 'Liść zwisa i matowieje, ale nie zmienia wyraźnie koloru.',
   wilting_wet_soil: 'Liść zwisa mimo mokrego podłoża, bo korzeniom brakuje tlenu.',
   blossom_end_rot: 'Brak wapnia w owocu. Zapadnięta plama przy czubku owocu: jasnobrązowa obwódka, ciemniejszy środek. Oparzenie słoneczne jest białe i leży od strony słońca.',
+  roots_rotten: 'Brak tlenu. Korzenie brązowe lub czarne i miękkie, kora schodzi z nich jak rękawiczka, podłoże pachnie stęchlizną. Zaczyna się tam, gdzie stoi woda.',
+  roots_dry: 'Przesuszenie. Drobne korzonki szarobrązowe, kruche i łamliwe, bryła odchodzi od ścian doniczki.',
+  roots_burnt: 'Sól lub kwas. Końcówki rdzawe i martwe, za nimi krótkie, gęste odgałęzienia, mało białych korzonków. Najgorzej tam, gdzie podłoże wysycha i roztwór gęstnieje.',
+  root_bound: 'Za mała doniczka. Korzenie owijają się po ścianie i tworzą filc na dnie, bryła trzyma kształt doniczki.',
+  roots_shallow: 'Korzenie są tylko u góry, dół bryły pusty. Na dole brakuje tlenu albo wody.',
 };

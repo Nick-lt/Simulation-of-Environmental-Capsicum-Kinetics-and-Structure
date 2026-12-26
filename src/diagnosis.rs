@@ -7,7 +7,8 @@
 use crate::blade::{Case, Leaf};
 use crate::canopy::Canopy;
 use crate::crop::*;
-use crate::crop_graph::{leaf_damage, VISIBLE};
+use crate::crop_graph::{leaf_damage, root_damage, VISIBLE};
+use crate::roots::{Harm, RootView};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -29,10 +30,15 @@ pub enum Symptom {
     Stunted,
     LushNoFruit,
     BleachedPatches,
+    RootsRotten,
+    RootsDry,
+    RootsBurnt,
+    RootBound,
+    RootsShallow,
 }
 
 impl Symptom {
-    pub const ALL: [Symptom; 16] = [
+    pub const ALL: [Symptom; 21] = [
         Symptom::OldLeavesYellow,
         Symptom::OldLeavesInterveinal,
         Symptom::OldLeafEdgesBurnt,
@@ -49,6 +55,11 @@ impl Symptom {
         Symptom::FlowerDrop,
         Symptom::LushNoFruit,
         Symptom::BlossomEndRot,
+        Symptom::RootsRotten,
+        Symptom::RootsDry,
+        Symptom::RootsBurnt,
+        Symptom::RootBound,
+        Symptom::RootsShallow,
     ];
 
     pub fn label(self) -> &'static str {
@@ -69,6 +80,11 @@ impl Symptom {
             Symptom::FlowerDrop => "Opadanie kwiatów i zawiązków",
             Symptom::LushNoFruit => "Bujne, ciemnozielone liście, mało owoców",
             Symptom::BlossomEndRot => "Sucha, zapadnięta plama na czubku owocu",
+            Symptom::RootsRotten => "Korzenie brązowe i miękkie, gniją",
+            Symptom::RootsDry => "Korzenie suche i kruche",
+            Symptom::RootsBurnt => "Korzenie rdzawe, z martwymi końcówkami",
+            Symptom::RootBound => "Zbita bryła, korzenie krążą po ścianie doniczki",
+            Symptom::RootsShallow => "Korzenie tylko w górnej części doniczki",
         }
     }
 
@@ -91,6 +107,11 @@ impl Symptom {
             Symptom::FlowerDrop => "brak zapylenia (powietrze stoi, brak owadów), wciornastki, częste przestawianie rośliny",
             Symptom::LushNoFruit => "zbyt młoda roślina, brak zapylenia",
             Symptom::BlossomEndRot => "oparzenie słoneczne owocu, antraknoza, uszkodzenie korzeni przy pieleniu",
+            Symptom::RootsRotten => "fytoftoroza, pythium lub rizoktonioza, larwy ziemiórek",
+            Symptom::RootsDry => "bryła, która po wyschnięciu odpycha wodę, przegrzana ciemna doniczka na słońcu",
+            Symptom::RootsBurnt => "świeży obornik lub nierozłożony kompost, chlor lub środek chwastobójczy w podłożu",
+            Symptom::RootBound => "roślina kupiona z przerośniętą bryłą",
+            Symptom::RootsShallow => "zbita warstwa w podłożu, chłodne dno doniczki, młoda roślina",
         }
     }
 
@@ -109,6 +130,11 @@ impl Symptom {
         })
     }
 
+    /// Seen only when the plant is taken out of its pot
+    pub fn on_roots(self) -> bool {
+        matches!(self, Symptom::RootsRotten | Symptom::RootsDry | Symptom::RootsBurnt | Symptom::RootBound | Symptom::RootsShallow)
+    }
+
     /// What happens in the leaf, for damage without a separate entry in the diagnosis
     fn direct_cause(self) -> &'static str {
         match self {
@@ -119,7 +145,11 @@ impl Symptom {
             Symptom::OldLeavesInterveinal => "roślina wycofuje magnez z tych liści",
             Symptom::YoungLeavesInterveinal => "za mało żelaza, gdy liść rósł",
             Symptom::LeafTipBurnSaltCrust => "sól odkłada się tam, gdzie kończy się strumień wody",
-            Symptom::WiltingWetSoil => "korzenie bez tlenu",
+            Symptom::WiltingWetSoil | Symptom::RootsRotten => "korzenie bez tlenu",
+            Symptom::RootsDry => "podłoże wyschło tam, gdzie były korzenie",
+            Symptom::RootsBurnt => "sól zebrała się przy korzeniach",
+            Symptom::RootBound => "brak miejsca na nowe korzenie",
+            Symptom::RootsShallow => "na dole jest za mało tlenu lub wody",
             _ => "przejściowy brak wody",
         }
     }
@@ -368,7 +398,7 @@ impl Context<'_> {
                     format!("Roślinie brakuje wody przez {} z {} dni.", r.dry_days, r.days.len()),
                     format!("Pod koniec okresu zdrowa roślina zużywa ok. {} l dziennie.", num(peak, 1)),
                 ],
-                &[Symptom::Wilting, Symptom::DroughtScorch, Symptom::Stunted, Symptom::FlowerDrop],
+                &[Symptom::Wilting, Symptom::DroughtScorch, Symptom::Stunted, Symptom::FlowerDrop, Symptom::RootsDry],
                 format!(
                     "Podlewaj tak, by dostarczyć ok. {} l dziennie w szczycie sezonu, aż trochę wody wycieknie dołem. Podlewaj, gdy zużyta jest połowa wody z podłoża. W pojemniku {} l podlewanie częściej niż raz dziennie oznacza za małą doniczkę.",
                     num(peak * 1.15, 1), num(c.medium.volume_l, 0)
@@ -382,8 +412,11 @@ impl Context<'_> {
                 "Podłoże zalane, korzenie bez tlenu",
                 0.3 + 0.7 * wet,
                 self.first_day(|d| d.water > 1.05),
-                vec![format!("Woda stoi w podłożu przez {} z {} dni.", r.waterlogged_days, r.days.len())],
-                &[Symptom::WiltingWetSoil, Symptom::Stunted, Symptom::OldLeavesYellow],
+                vec![
+                    format!("Woda stoi w podłożu przez {} z {} dni.", r.waterlogged_days, r.days.len()),
+                    format!("Brak tlenu zabił {} korzeni.", percent(r.last().roots.dead[Harm::Suffocation as usize])),
+                ],
+                &[Symptom::WiltingWetSoil, Symptom::RootsRotten, Symptom::RootsShallow, Symptom::Stunted, Symptom::OldLeavesYellow],
                 "Zrób otwory odpływowe, wylewaj wodę z podstawki i podlewaj dopiero, gdy wierzch podłoża przeschnie na 2–3 cm.",
             );
         }
@@ -397,6 +430,63 @@ impl Context<'_> {
                 vec![format!("{} wody przelatuje przez podłoże i zabiera azot (ok. {} g, {} podanego).", percent(r.drained_l / r.watered_l), num(r.n_leached / 1000.0, 1), percent(lost.min(1.0)))],
                 &[],
                 "Wystarczy odpływ 10–20%. Zmniejsz porcję albo podlewaj rzadziej.",
+            );
+        }
+    }
+
+    /// Problems of the root zone that the balance of the whole pot does not show
+    fn root_zone(&mut self) {
+        let (c, r) = (self.c, self.r);
+        let n = r.days.len() as f64;
+        let roots = &r.last().roots;
+        let mineral = c.medium.kind.props().mineral;
+        let suffocated = roots.dead[Harm::Suffocation as usize];
+        let airless = r.days.iter().filter(|d| d.roots.oxygen_min < 2.0).count();
+        if r.waterlogged_days as f64 / n <= 0.1 && (suffocated > 0.05 || airless as f64 > 0.3 * n) && !c.medium.in_ground {
+            let loss = 1.0 - r.late_mean(|d| d.root_factor);
+            self.add(
+                "airless_roots",
+                if mineral { "Ziemia w doniczce nie przepuszcza powietrza" } else { "Dno doniczki bez tlenu" },
+                (0.15 + suffocated + loss).min(0.9),
+                self.first_day(|d| d.roots.oxygen_min < 2.0),
+                vec![
+                    format!("Przez {airless} z {} dni w najgorszej warstwie było mniej niż 2 kPa tlenu (w powietrzu jest 21).", r.days.len()),
+                    format!("Brak tlenu zabił {} korzeni, a w dolnej połowie doniczki rośnie {} żywych.", percent(suffocated), percent(roots.lower_half)),
+                ],
+                &[Symptom::RootsRotten, Symptom::RootsShallow, Symptom::WiltingWetSoil, Symptom::Stunted],
+                if mineral {
+                    "Przesadź do podłoża doniczkowego (torf lub kokos z 20–30% perlitu). Ziemia ogrodowa w doniczce trzyma przy dnie wodę, której nie oddaje grawitacyjnie. Drenaż z kamyków tego nie zmieni, wyższa doniczka pomaga."
+                } else {
+                    "Daj luźniejsze podłoże (20–30% perlitu) lub większą doniczkę i podlewaj dopiero, gdy wierzch przeschnie."
+                },
+            );
+        }
+        let dry_bottom = r.days.iter().filter(|d| d.roots.water_bottom < 0.1 && d.roots.water_top > d.roots.water_bottom).count();
+        if !c.irrigation.when_dry && dry_bottom as f64 > 0.2 * n && !c.medium.in_ground {
+            let depth = Symptom::RootsShallow;
+            self.add(
+                "shallow_watering",
+                "Woda nie dociera na dno doniczki",
+                0.2 + 0.4 * dry_bottom as f64 / n,
+                self.first_day(|d| d.roots.water_bottom < 0.1),
+                vec![format!("Dolna część podłoża jest sucha przez {dry_bottom} z {} dni, choć wierzch bywa mokry. Przesuszenie zabiło {} korzeni.", r.days.len(), percent(roots.dead[Harm::Drought as usize]))],
+                &[Symptom::RootsDry, depth],
+                "Podlewaj rzadziej, ale tyle, by woda przesiąkła całą bryłę i lekko wyciekła dołem. Mocno wyschniętą bryłę zanurz na 20–30 minut w wodzie.",
+            );
+        }
+        if let Some(d) = root_damage(roots, c.medium.in_ground).iter().find(|d| d.symptom == Symptom::RootBound) {
+            let missing = 1.0 - r.late_mean(|d| d.roots.young);
+            self.add(
+                "root_bound",
+                "Doniczka jest za mała dla korzeni",
+                (0.25 + 0.6 * missing) * d.strength.max(0.6),
+                self.first_day(|d| d.roots.density > 1.5),
+                vec![
+                    format!("W litrze podłoża jest {} g suchych korzeni, a {} z nich biegnie przy ścianie lub dnie.", num(roots.density, 1), percent(roots.at_wall)),
+                    format!("Młodych korzeni, które pobierają wapń i żelazo, jest o {} mniej, niż potrzebuje taka roślina.", percent(missing)),
+                ],
+                &[Symptom::RootBound, Symptom::Stunted],
+                format!("Przesadź do doniczki ok. {} l i rozluźnij krążące korzenie na obwodzie bryły.", num((c.medium.volume_l * 2.0).max(5.0), 0)),
             );
         }
     }
@@ -439,7 +529,7 @@ impl Context<'_> {
                     drift,
                     format!("Przemiany azotu amonowego i mocznika dały {} meq kwasu na litr podłoża, woda oddała {} meq zasad.", num(r.acid_meq_l, 0), num(r.base_meq_l, 0)),
                 ],
-                &[Symptom::Stunted, Symptom::OldLeavesInterveinal],
+                &[Symptom::Stunted, Symptom::OldLeavesInterveinal, Symptom::RootsBurnt],
                 "Dodaj dolomit (2–3 g na litr podłoża) i przejdź na nawóz z azotem głównie azotanowym.",
             );
         }
@@ -451,7 +541,7 @@ impl Context<'_> {
                 (0.07 * (ec - 3.0)).max(0.15),
                 self.first_day(|d| d.ec > 3.0),
                 vec![format!("Roztwór w podłożu ma EC ok. {} mS/cm; powyżej 3 papryka traci ok. 7% plonu na każdą jednostkę.", num(ec, 1))],
-                &[Symptom::LeafTipBurnSaltCrust, Symptom::Stunted, Symptom::Wilting],
+                &[Symptom::LeafTipBurnSaltCrust, Symptom::RootsBurnt, Symptom::Stunted, Symptom::Wilting],
                 "Przelej podłoże wodą bez nawozu (2–3 objętości doniczki), a potem zmniejsz dawkę lub nawoź rzadziej.",
             );
         }
@@ -500,6 +590,11 @@ impl Context<'_> {
                 evidence.push(format!("Rozpuszczalnego żelaza w podłożu: {} mg/l przy pH {}.", num(solution, 2), num(last.ph, 1)));
             } else {
                 evidence.push(format!("W roztworze glebowym: {} mg/l {}.", num(solution, 1), NUTRIENTS[i]));
+            }
+            // Ca and Fe come in through young roots only
+            let young = r.late_mean(|d| d.roots.young);
+            if (i == CA || i == FE) && young < 0.7 {
+                evidence.push(format!("Młodych korzeni, które pobierają ten składnik, jest o {} za mało.", percent(1.0 - young)));
             }
             let ph = last.ph;
             let action = match i {
@@ -573,6 +668,11 @@ impl Context<'_> {
             why.push(format!("bardzo suche powietrze (VPD {} kPa) kieruje wapń do liści zamiast do owoców", num(r.vpd, 1)));
             fixes.push("cieniuj i podnieś wilgotność powietrza");
         }
+        let young = mean(&|d| d.roots.young);
+        if young < 0.7 {
+            why.push(format!("za mało młodych korzeni (o {} mniej niż trzeba), a wapń wchodzi głównie nimi", percent(1.0 - young)));
+            fixes.push("popraw warunki korzeni");
+        }
         let ph = r.late_mean(|d| d.ph);
         if ph < 5.2 {
             why.push(format!("kwaśne podłoże (pH {}) hamuje pobieranie wapnia", num(ph, 1)));
@@ -625,6 +725,7 @@ impl Context<'_> {
 
 fn assumptions(c: &Cultivation) -> Vec<String> {
     let mut a = vec![];
+    a.push("Progi obumierania korzeni są dobrane, bo dla papryki brakuje pomiarów. Grzybów i lęgniowców (np. Pythium) model nie liczy, a w mokrym podłożu zwykle przyspieszają gnicie.".into());
     if c.water.hco3.is_none() {
         a.push(format!(
             "Nie podano HCO₃ w wodzie, przyjęto {} mg/l na podstawie twardości. To najważniejsza liczba dla pH podłoża: znajdziesz ją w analizie wodociągów jako zasadowość lub wodorowęglany.",
@@ -688,6 +789,11 @@ fn levers(c: &Cultivation, r: &CropResult) -> Vec<(&'static str, String, Cultiva
     }
     if !c.irrigation.when_dry {
         try_change("water", "Podlewanie do lekkiego odpływu, gdy zużyta jest połowa wody z podłoża".into(), &|n| n.irrigation.when_dry = true);
+    }
+    if c.medium.kind.props().mineral && !c.medium.in_ground {
+        try_change("medium", "Podłoże doniczkowe zamiast ziemi ogrodowej".into(), &|n| {
+            n.medium = Medium { kind: MediumKind::Peat, ph: 6.0, n: None, p: None, k: None, ca: None, mg: None, ..n.medium }
+        });
     }
     if !c.medium.drains {
         try_change("drainage", "Odpływ w doniczce, pusta podstawka".into(), &|n| n.medium.drains = true);
@@ -808,7 +914,9 @@ fn compare(observed: &[Symptom], predicted: &[PredictedSymptom]) -> (Vec<Compari
         };
         out.push(Comparison { symptom: s, label: s.label(), agreement, note });
     }
-    for p in predicted.iter().filter(|p| p.strength >= OBVIOUS && !observed.contains(&p.symptom)) {
+    // Few people have looked at the roots; do not miss what nobody could see
+    let looked = observed.iter().any(|s| s.on_roots());
+    for p in predicted.iter().filter(|p| p.strength >= OBVIOUS && !observed.contains(&p.symptom) && (looked || !p.symptom.on_roots())) {
         out.push(Comparison {
             symptom: p.symptom,
             label: p.label,
@@ -830,6 +938,8 @@ pub struct Examination {
     pub canopy: Canopy,
     /// Leaves at the end of each requested day
     pub leaves: Vec<Vec<Leaf>>,
+    /// Root zone at the end of each requested day
+    pub roots: Vec<RootView>,
 }
 
 /// Average strength on the worst leaves; damage to a few of them is noticed
@@ -866,14 +976,17 @@ fn seen_on_leaves(day: &Day, leaves: &[Leaf]) -> (Vec<(Symptom, f64)>, Option<St
 /// plant refers to the last of them.
 pub fn examine(c: &Cultivation, at: &[u32]) -> Result<Examination, String> {
     c.validate()?;
-    let r = simulate(c);
+    let (r, roots) = simulate_roots(c, at);
     let canopy = Canopy::new(c, &r.days);
     let leaves = canopy.grow(at);
-    let (seen, overlap) = seen_on_leaves(&r.days[at[at.len() - 1] as usize - 1], leaves.last().expect("at least one day"));
+    let day = &r.days[at[at.len() - 1] as usize - 1];
+    let (mut seen, overlap) = seen_on_leaves(day, leaves.last().expect("at least one day"));
+    seen.extend(root_damage(&day.roots, c.medium.in_ground).iter().map(|d| (d.symptom, d.strength)));
     let mut ctx = Context { c, r: &r, issues: vec![] };
     ctx.light();
     ctx.temperature();
     ctx.watering();
+    ctx.root_zone();
     ctx.ph_and_salinity();
     ctx.nutrients();
     ctx.blossom_end_rot();
@@ -886,7 +999,7 @@ pub fn examine(c: &Cultivation, at: &[u32]) -> Result<Examination, String> {
         .filter_map(|&s| {
             // `issues` is sorted, so the first match is the strongest cause
             let issue = issues.iter().find(|i| i.symptoms.contains(&s));
-            if s.case().is_some() || matches!(s, Symptom::Wilting | Symptom::WiltingWetSoil) {
+            if s.case().is_some() || s.on_roots() || matches!(s, Symptom::Wilting | Symptom::WiltingWetSoil) {
                 let &(_, strength) = seen.iter().find(|l| l.0 == s)?;
                 let cause = issue.map_or(s.direct_cause().to_string(), |i| i.title.to_lowercase());
                 return Some(PredictedSymptom { symptom: s, label: s.label(), strength, cause });
@@ -932,7 +1045,7 @@ pub fn examine(c: &Cultivation, at: &[u32]) -> Result<Examination, String> {
         water_hardness_dh: c.water.hardness_dh(),
         result: r,
     };
-    Ok(Examination { report, canopy, leaves })
+    Ok(Examination { report, canopy, leaves, roots })
 }
 
 /// Plain-text report for the terminal

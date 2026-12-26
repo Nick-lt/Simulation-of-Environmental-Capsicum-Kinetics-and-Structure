@@ -3,7 +3,7 @@
 Opis tego, co liczy zakładka „Diagnoza uprawy" i polecenie `capsicum-fspm diagnose`:
 równania, skąd są liczby, które z nich są założeniami i czego model nie potrafi.
 Kod: `src/crop.rs` (bilans dzienny), `src/diagnosis.rs` (diagnoza),
-`src/crop_graph.rs` (roślina 3D i auksyna).
+`src/roots.rs` (korzenie i podłoże), `src/crop_graph.rs` (roślina 3D i auksyna).
 
 ## Co to jest, a co nie
 
@@ -32,7 +32,8 @@ Ułamki dla balkonu, szklarni i parapetu to założenia. Pomiar jest zawsze leps
 Skład z etykiety jest przeliczany z tlenków: P = 0,436·P₂O₅, K = 0,830·K₂O,
 Ca = 0,715·CaO, Mg = 0,603·MgO. Nawozy wolno działające uwalniają się wykładniczo (95%
 w podanym czasie). Nadmiar wody odpływa i zabiera rozpuszczone sole. Bez odpływu
-podłoże się zalewa, a korzeniom brakuje tlenu.
+podłoże się zalewa. Rozkład wody, soli i tlenu w głąb opisuje część
+[Korzenie i podłoże](#korzenie-i-podłoże).
 
 Amon, P, K, Ca i Mg są w równowadze między roztworem a cząstkami podłoża (stały
 współczynnik podziału `kd`). Azotan i mocznik są w całości w roztworze.
@@ -75,17 +76,73 @@ Ca na g suchej masy.
   której wynika.
 - **Objawy na liściach** pochodzą z modelu liścia (niżej). Pokazywane są wszystkie, które
   przekraczają próg widoczności, a nie tylko najsilniejszy. Nasilenie to średnia z czterech
-  najbardziej uszkodzonych liści. Pozostałe objawy (np. opadanie kwiatów) wynikają z problemów.
+  najbardziej uszkodzonych liści. Objawy na korzeniach pochodzą z modelu korzeni i porównanie
+  wypomina ich brak tylko wtedy, gdy zaznaczysz choć jeden z nich. Pozostałe objawy (np. opadanie kwiatów) wynikają z problemów.
 - **Porównanie**: każdy objaw jest „zgodny", „niewytłumaczony" (jest na roślinie, a nie
   wynika z podanych warunków, więc szukaj błędu w danych, choroby lub szkodnika) albo
   „niezgłoszony" (model go przewiduje, a Ty go nie widzisz).
 - **Co by było, gdyby**: ta sama symulacja z jedną zmienioną rzeczą.
 
+## Korzenie i podłoże
+
+Kod: `src/roots.rs`. Podłoże ma 10 warstw, a korzenie to rosnąca w 3D sieć do 900 odcinków.
+Każdy odcinek zastępuje też drobne korzonki, których osobno nie widać. Miejsce uszkodzeń nie
+jest nigdzie zapisane: wynika z warunków w warstwie, przez którą korzeń przechodzi.
+
+Każdego dnia:
+
+1. **Woda** wchodzi od góry i wypełnia kolejne warstwy. Ile warstwa zatrzyma, mówi krzywa
+   van Genuchtena i jej wysokość nad dnem. Przy dnie doniczki woda zostaje zawsze, więc niska
+   doniczka jest wilgotniejsza od wysokiej. W gruncie podglebie ściąga wodę w dół.
+2. **Sól** płynie z wodą, a zostaje tam, gdzie korzenie wodę zabrały. Suma soli jest zawsze
+   równa tej z bilansu składników.
+3. **Tlen** dyfunduje od powierzchni przez pory z powietrzem (Millington-Quirk), a zużywają go
+   korzenie i mikroorganizmy. Zalane pory prawie go nie przepuszczają.
+4. **Końcówki** rosną tam, gdzie jest woda, tlen, miejsce i ciepło. Przy ścianie skręcają i biegną
+   wzdłuż niej.
+5. **Obumieranie** zależy od warunków w warstwie. Najpierw giną cienkie korzonki. Odcinek poniżej
+   martwego korzenia jest odcięty od rośliny.
+
+| Przyczyna | Kiedy korzeń obumiera | Najwięcej na dobę |
+|---|---|---|
+| brak tlenu | poniżej 2 kPa (w powietrzu 21) | 30% |
+| przesuszenie | poniżej 8% dostępnej wody | 8% |
+| sól | powyżej EC 9 mS/cm w roztworze przy korzeniu | 12% |
+| kwas | niskie pH i za mało Ca, który chroni końcówki | 15% |
+
+**Wpływ na roślinę:**
+
+- wodę i składniki pobierają tylko żywe korzenie z tlenem. Potrzeba ich ok. 7 g na m² liści,
+- roślina widzi wodę i sól tam, gdzie ma korzenie, a nie średnią z doniczki,
+- **Ca i Fe wchodzą głównie młodymi korzeniami** (do ok. 10 dni). Dlatego zgniłe lub ściśnięte
+  korzenie dają suchą zgniliznę owoców i żółte młode liście, choć składników w podłożu nie brakuje,
+- przy niedostatku wody lub korzeni więcej przyrostu idzie w korzenie, kosztem liści.
+
+| Warunki (75 dni, reszta jak w przykładzie) | Co wychodzi z modelu |
+|---|---|
+| torf, 10 l | korzenie zdrowe, wypełniają doniczkę |
+| doniczka 3 l | zbita bryła, 42% korzeni przy ścianie, plon ok. 40% |
+| glina w doniczce | żywe tylko u góry, 59% zgniłych, plon ok. 20% |
+| zalewanie bez odpływu | wszystkie zgniłe, roślina więdnie w mokrym podłożu |
+| 0,3 l codziennie | sucha dolna część, drobne korzonki zaschnięte |
+| pięciokrotna dawka 20-20-20 | spalone tam, gdzie zebrała się sól |
+
+**Skąd są liczby.** Z literatury: krzywe retencji gleb mineralnych (Carsel i Parrish), ochrona
+przez Ca przy niskim pH (Koyama 2001, rzodkiewnik), udział młodych korzeni w pobieraniu Ca
+(cebula), co najmniej 10% powietrza w podłożu doniczkowym, śmierć końcówek bez tlenu w 8–24 h.
+**Dobrane, bez danych dla papryki:** progi i tempo obumierania z tabeli, oddychanie korzeni,
+tempo wydłużania i rozgałęziania, 7 g/m², 10 dni młodości, największe zagęszczenie 4 g/l.
+
+**Czego tu nie ma:** patogenów (w mokrym podłożu *Pythium* i *Phytophthora* zwykle przyspieszają
+gnicie), nagrzewania ścian doniczki na słońcu, bryły odpychającej wodę po wyschnięciu, różnic
+pH i składników między warstwami (warstwy różnią się wodą, solą i tlenem) oraz kształtu innego
+niż walec o wysokości równej średnicy.
+
 ## Roślina 3D i auksyna
 
 Liczba liści i owoców, ich wielkość oraz stan wynikają z modelu uprawy. Układ
 przestrzenny jest schematyczny: 9 węzłów na pędzie głównym, potem rozwidlenie w każdym
-węźle, jak u papryki. Rysowane są najwyżej 72 liście i 36 owoców. Na tym grafie działa
+węźle, jak u papryki. Korzenie pochodzą wprost z modelu korzeni. Rysowane są najwyżej 72 liście i 36 owoców. Na tym grafie działa
 model kanalizacji auksyny. Wynik auksyny **nie wpływa** na diagnozę.
 
 ## Liść od środka
@@ -179,6 +236,7 @@ jeśli symulacja rozmija się z Twoją rośliną:
   ostrego progu,
 - podatność na suchą zgniliznę i odporność na upał poszczególnych gatunków
   (np. +2 °C dla *C. chinense*),
+- progi i tempo obumierania korzeni, ich oddychanie i wzrost,
 - wpływ nadmiaru azotu na owocowanie,
 - przeliczniki światła dla balkonu, szklarni i parapetu.
 
@@ -206,3 +264,8 @@ policz okresy osobno.
 - Żelazo w liściu: [PMC3895801](https://pmc.ncbi.nlm.nih.gov/articles/PMC3895801), [Frontiers 2014](https://www.frontiersin.org/articles/10.3389/fpls.2014.00002/full)
 - Wycofywanie składników ze starych liści: [Maillard i in. 2015](https://pmc.ncbi.nlm.nih.gov/articles/PMC4429656), [UF/IFAS HS1373](https://edis.ifas.ufl.edu/publication/HS1373/pdf)
 - Dyfuzja między komórkami: [Liesche i Schulz 2013](https://pmc.ncbi.nlm.nih.gov/articles/PMC3685819)
+- Podłoże i powietrze przy korzeniach: [UC ANR](https://ucanr.edu/node/101549), [University of Arkansas](https://greenhouse.hosted.uark.edu/Unit07/Printer_Friendly.html), [krzywe retencji podłoży](https://woodsubstrates.cals.ncsu.edu/wp-content/uploads/sites/39/2020/02/hydrological-properties-moisture-retention.pdf)
+- Korzenie bez tlenu: [PMC159329](https://pmc.ncbi.nlm.nih.gov/articles/PMC159329), [PMC1066370](https://pmc.ncbi.nlm.nih.gov/articles/PMC1066370), [PMC1064246](https://pmc.ncbi.nlm.nih.gov/articles/PMC1064246)
+- Pobieranie Ca przez młode i stare korzenie: [cebula, PMC419852](https://pmc.ncbi.nlm.nih.gov/articles/PMC419852). Ca przy niskim pH: [Koyama i in. 2001](https://pubmed.ncbi.nlm.nih.gov/11283181)
+- Wielkość doniczki: [papryka](https://agris.fao.org/search/en/records/65df1c4e4c5aef494fdfd104), [Poorter i in., metaanaliza](https://www.esalq.usp.br/lepse/imgs/conteudo_thumb/Pot-size-matters-a-meta-analysis-of-the-effects-of-rooting.pdf)
+- Choroby korzeni, których model nie liczy: [UC IPM](https://ipm.ucanr.edu/agriculture/peppers/root-and-crown-rots-and-damping-off-diseases/)

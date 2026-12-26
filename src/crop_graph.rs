@@ -9,6 +9,7 @@ use crate::canopy::Canopy;
 use crate::crop::*;
 use crate::diagnosis::Symptom;
 use crate::feedback::FeedbackFunction;
+use crate::roots::{Harm, RootDay};
 use crate::graph::{NutrientState, OrganStage, PlantGraph, SimulationParams, TissueNode, TissueType, TransportEdge};
 use crate::simulation::run_simulation_inplace;
 use crate::stress::{update_stress_factors, StressThresholds};
@@ -204,7 +205,7 @@ pub const VISIBLE: f64 = 0.15;
 /// Everything that can be seen on a leaf, strongest first
 pub fn leaf_damage(day: &Day, leaf: &Leaf) -> Vec<Damage> {
     let s = leaf.signs();
-    let wet = day.water_mean > 1.0;
+    let wet = day.water_mean > 1.0 || day.water_mean > 0.6 && day.roots.dead[Harm::Suffocation as usize] > 0.05;
     // Roots without oxygen also make leaves droop through ethylene, at full turgor
     let droop = if wet { 0.8 * (1.0 - day.root_factor) } else { 0.0 };
     let damage = [
@@ -223,6 +224,23 @@ pub fn leaf_damage(day: &Day, leaf: &Leaf) -> Vec<Damage> {
         .filter(|&(strength, _)| strength >= VISIBLE)
         .map(|(strength, symptom)| Damage { symptom, strength: strength.min(1.0) })
         .collect();
+    visible.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+    visible
+}
+
+/// What the roots look like when the plant is taken out of its pot, strongest first
+pub fn root_damage(roots: &RootDay, open: bool) -> Vec<Damage> {
+    let ramp = |x: f64, a: f64, b: f64| ((x - a) / (b - a)).clamp(0.0, 1.0);
+    let dead = |h: Harm| 1.4 * roots.dead[h as usize];
+    let damage = [
+        (dead(Harm::Suffocation), Symptom::RootsRotten),
+        (dead(Harm::Drought), Symptom::RootsDry),
+        (dead(Harm::Salt) + dead(Harm::Acid), Symptom::RootsBurnt),
+        (if open { 0.0 } else { ramp(roots.density, 1.0, 2.2) * ramp(roots.at_wall, 0.2, 0.45) }, Symptom::RootBound),
+        (if open || roots.live_g < 1.0 { 0.0 } else { ramp(roots.lower_half, 0.15, 0.0) }, Symptom::RootsShallow),
+    ];
+    let mut visible: Vec<Damage> =
+        damage.into_iter().filter(|d| d.0 >= VISIBLE).map(|(strength, symptom)| Damage { symptom, strength: strength.min(1.0) }).collect();
     visible.sort_by(|a, b| b.strength.total_cmp(&a.strength));
     visible
 }

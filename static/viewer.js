@@ -183,8 +183,9 @@ function cropModel(snapshot, mode, symptomLabels) {
       continue;
     }
     const root = type === 'Root';
+    if (root && mode === 'health') continue; // drawn from the root model
     const r = mode === 'auxin' ? 0.06 + 0.5 * Math.sqrt(e.strength / sMax) : root ? 0.22 : 0.1 + 0.07 * Math.sqrt(load[up]);
-    const color = mode === 'auxin' ? byAuxin(up) : root ? new THREE.Color(0xa5835f).lerp(new THREE.Color(0x4a3524), 1 - organs[up].health) : 0x6f9a4e;
+    const color = mode === 'auxin' ? byAuxin(up) : 0x6f9a4e;
     g.add(cylinder(vec(nodes[low].pos), vec(nodes[up].pos), r, color));
   }
 
@@ -214,7 +215,8 @@ function cropModel(snapshot, mode, symptomLabels) {
     mesh.userData.label = state ? `${n.label}: ${state}` : n.label;
     g.add(mesh);
   });
-  const soil = new THREE.Mesh(new THREE.CircleGeometry(14, 40), new THREE.MeshStandardMaterial({ color: 0x5b4634, transparent: true, opacity: 0.55, side: THREE.DoubleSide, roughness: 1 }));
+  if (mode === 'health') rootModel(snapshot.roots).forEach(m => g.add(m));
+  const soil = new THREE.Mesh(new THREE.CircleGeometry(snapshot.roots.pot.radius, 40), new THREE.MeshStandardMaterial({ color: 0x5b4634, transparent: true, opacity: 0.55, side: THREE.DoubleSide, roughness: 1 }));
   soil.rotation.x = -Math.PI / 2;
   g.add(soil);
   return g;

@@ -259,6 +259,8 @@ function showCharts(days) {
   lineChart(box, series(d => d.ph), { title: 'pH podłoża', band: [5.5, 6.8], note: 'pas: zakres dobry dla papryki' });
   lineChart(box, series(d => d.ec), { title: 'EC przy korzeniach', unit: 'mS/cm', min: 0, note: 'stężenie soli w roztworze' });
   lineChart(box, series(d => d.water * 100), { title: 'Dostępna woda', unit: '%', min: 0, max: Math.max(100, max(d => d.water * 100)), digits: 0, note: 'powyżej 100%: podłoże zalane' });
+  lineChart(box, series(d => d.roots.live_g), { title: 'Żywe korzenie', unit: 'g', min: 0, note: 'sucha masa' });
+  lineChart(box, series(d => d.roots.oxygen_min), { title: 'Tlen w najgorszej warstwie', unit: 'kPa', min: 0, max: 21, limit: { value: 2 }, note: 'poniżej 2 korzenie obumierają, w powietrzu jest 21' });
   lineChart(box, series(d => d.leaf_area_m2), { title: 'Powierzchnia liści', unit: 'm²', min: 0, digits: 2 });
   lineChart(box, series(d => d.fruit_fresh_g), { title: 'Świeża masa owoców', unit: 'g', min: 0, digits: 0 });
   lineChart(box, series(d => d.ber_risk * 100), { title: 'Ryzyko suchej zgnilizny', unit: '%', min: 0, max: 100, digits: 0, note: 'dla owoców zawiązanych danego dnia' });
@@ -290,7 +292,7 @@ function drawPlant(reframe) {
   const found = Object.entries(count).map(([k, n]) => `${symptomLabels[k].toLowerCase()} (${n})`).join('; ');
   $('#plant-note').textContent = mode === 'auxin'
     ? 'Ciemniejszy kolor: więcej auksyny. Grubość pędu: siła transportu, czyli przyszłych wiązek przewodzących.'
-    : `Kształt jest schematyczny, a liczba liści i owoców wynika z modelu. ${found ? `Organy z objawami: ${found}.` : 'Żaden organ nie ma objawów.'} Kliknij liść lub owoc, aby zobaczyć go z bliska. Kolory liści liczy model, a opisy obok mówią, jak objaw wygląda na prawdziwej roślinie.`;
+    : `Kształt jest schematyczny, a liczba liści i owoców oraz korzenie wynikają z modelu. ${found ? `Organy z objawami: ${found}.` : 'Żaden organ nie ma objawów.'} Kliknij liść lub owoc, aby zobaczyć go z bliska. Kolory liści liczy model, a opisy obok mówią, jak objaw wygląda na prawdziwej roślinie.`;
   // One of the older leaves, one of the younger ones and a fruit: those with the most
   // kinds of damage, and among these the worst
   const all = kind => s.organs.map((_, i) => i).filter(i => s.graph.nodes[i].tissue_type === kind);
@@ -301,6 +303,8 @@ function drawPlant(reframe) {
   showCloseup(picked.filter((i, k) => i !== undefined && (k === 0 || s.organs[i].symptom)));
   // The frame of the last day is used throughout, so that growth stays visible
   const frame = reframe && new THREE.Box3().setFromPoints(last.snapshots[last.snapshots.length - 1].graph.nodes.map(n => vec(n.pos)));
+  if (frame) frame.expandByPoint(vec([0, 0, -s.roots.pot.height]));
+  rootPanel($('#root-zone'), s.roots, s.day, s.root_damage.map(d => ({ ...d, label: symptomLabels[d.symptom] })));
   plantViewer.show(cropModel(s, mode, symptomLabels), frame);
 }
 /** Large pictures of organs with the features that identify their damage */

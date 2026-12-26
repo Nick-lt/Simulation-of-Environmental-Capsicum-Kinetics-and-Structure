@@ -273,3 +273,50 @@ fn several_mistakes_give_crossed_symptoms() {
     });
     assert!(!sees(&soft, Symptom::YoungLeavesInterveinal) && sees(&soft, Symptom::OldLeafEdgesBurnt), "{:?}", soft.predicted);
 }
+
+#[test]
+fn water_balance_closes() {
+    for c in [crop(|_| {}), crop(|c| c.medium.volume_l = 2.0), crop(|c| c.irrigation = Irrigation { when_dry: false, litres: 0.4, every_days: 1 })] {
+        let r = simulate(&c);
+        let soil = capsicum_fspm::roots::Soil::new(&c.medium);
+        let span = soil.capacity() - soil.at_wilting();
+        let rain = c.climate.rain_mm_week;
+        assert_eq!(rain, 0.0);
+        let change = (r.last().water - 1.0) * span;
+        assert!((r.watered_l - r.drained_l - r.transpired_l - change).abs() < 1e-6, "{} {change}", r.watered_l - r.drained_l - r.transpired_l);
+    }
+}
+
+#[test]
+fn root_damage_reaches_the_shoot() {
+    let sees = |r: &Report, s| r.predicted.iter().any(|p| p.symptom == s && p.strength > 0.25);
+    // Garden soil in a pot: rot below, wilting above, and too little Ca for the fruits
+    let clay = report(|c| c.medium.kind = MediumKind::Clay);
+    assert!(has(&clay, "airless_roots") && sees(&clay, Symptom::RootsRotten) && sees(&clay, Symptom::RootsShallow), "{:?}", clay.predicted);
+    assert!(sees(&clay, Symptom::BlossomEndRot) && clay.plan.iter().any(|p| p.contains("Podłoże doniczkowe")), "{:?}", clay.plan);
+    // The bigger the pot, the better, but with less and less gain
+    let grams = |v| report(|c| c.medium.volume_l = v).now.healthy_yield_g;
+    let g = [2.0, 4.0, 8.0, 16.0].map(grams);
+    assert!(g.windows(2).all(|w| w[1] > w[0]) && g[3] / g[2] < g[1] / g[0], "{g:?}");
+    let small = report(|c| c.medium.volume_l = 3.0);
+    assert!(has(&small, "root_bound") && sees(&small, Symptom::RootBound));
+    // A flooded plant wilts for lack of oxygen, not of water
+    let drowned = report(|c| {
+        c.medium.drains = false;
+        c.irrigation = Irrigation { when_dry: false, litres: 2.0, every_days: 1 };
+    });
+    assert!(drowned.verdict.contains("zalane") && !has(&drowned, "drought"), "{}", drowned.verdict);
+}
+
+#[test]
+fn roots_nobody_looked_at_are_not_held_against_the_grower() {
+    let clay = |observed| {
+        report(|c| {
+            c.medium.kind = MediumKind::Clay;
+            c.observed = observed;
+        })
+    };
+    let missed = |r: &Report, s| r.comparison.iter().any(|c| c.symptom == s && c.agreement == Agreement::NotSeen);
+    assert!(!missed(&clay(vec![Symptom::BlossomEndRot]), Symptom::RootsRotten));
+    assert!(missed(&clay(vec![Symptom::RootsShallow]), Symptom::RootsRotten));
+}

@@ -6,6 +6,7 @@
 //! → tissue concentrations → growth and symptoms. Equations, sources and limits are
 //! documented in `docs/MODEL.md`.
 
+use crate::roots::{Climate as RootClimate, RootDay, RootView, Roots};
 use serde::{Deserialize, Serialize};
 
 // ── Inputs ──────────────────────────────────────────────────────────────────
@@ -621,7 +622,10 @@ pub struct Day {
     pub nutrient_factor: [f64; 6],
     pub water_factor: f64,
     pub salt_factor: f64,
+    /// Water and nutrients that the living, aerated roots can take up, relative to what the
+    /// leaves need
     pub root_factor: f64,
+    pub roots: RootDay,
     /// The same as `water`, but averaged between morning and evening
     pub water_mean: f64,
     pub transpiration_l: f64,
@@ -701,11 +705,14 @@ fn saturation_vp(t: f64) -> f64 {
 }
 
 pub fn simulate(c: &Cultivation) -> CropResult {
+    simulate_roots(c, &[]).0
+}
+
+/// Simulation with pictures of the root zone at the end of the days `at` (ascending)
+pub fn simulate_roots(c: &Cultivation, at: &[u32]) -> (CropResult, Vec<RootView>) {
     let props = c.medium.kind.props();
     let traits = c.plant.kind.traits();
     let v = c.medium.volume_l;
-    let (capacity, wilting) = (props.capacity * v, props.wilting * v);
-    let ceiling = if c.medium.drains { capacity } else { props.porosity * v };
 
     // Constant drivers
     let dli = c.light.dli();
@@ -733,13 +740,16 @@ pub fn simulate(c: &Cultivation) -> CropResult {
     let mut chelate = [0.0f64; 4]; // mg Fe by IronForm
     let mut slow: Vec<(usize, f64)> = vec![]; // (fertilizer, undissolved g)
     let mut ph = c.medium.ph;
-    let mut water = capacity;
     let (mut veg, mut tt) = match c.plant.start {
         StartStage::Seedling => (0.1, 100.0),
         StartStage::Transplant => (1.5, 450.0),
         StartStage::Flowering => (15.0, traits.flowering_tt),
     };
     let mut leaf_area = veg * 0.55 * SLA;
+    let mut roots = Roots::new(&c.medium, c.plant.start, ROOT_SHARE * veg);
+    let mut views = vec![];
+    let (capacity, wilting) = (roots.soil.capacity(), roots.soil.at_wilting());
+    let mut water = capacity;
     let mut plant: [f64; 6] = std::array::from_fn(|i| TARGET[i] * veg);
     let (mut young_ca, mut young_fe) = (TARGET[CA], TARGET[FE]);
     let mut fruit = 0.0;
@@ -782,11 +792,16 @@ pub fn simulate(c: &Cultivation) -> CropResult {
         }
     };
 
+    // Dissolved salt (EC × L)
+    let salt_load = |s: &Salts| dissolved(s, capacity).ec() * capacity;
+    roots.soil.match_salt(salt_load(&pool));
+
     for day in 1..=c.days {
         let mut base = 0.0; // meq of base added to the medium today
+        let load = salt_load(&pool);
 
         // 1. Watering and fertilizing
-        let available = (water - wilting) / (capacity - wilting);
+        let available = roots.reachable();
         let poured = if c.irrigation.when_dry {
             // At least every 5 days, so that small plants get their feed as well
             if available < 0.5 || day == 1 || day - last_poured >= 5 {
@@ -830,19 +845,20 @@ pub fn simulate(c: &Cultivation) -> CropResult {
         }
         slow.retain(|(_, left)| *left > 1e-6);
 
-        // 2. Drainage takes dissolved salts with it
+        // 2. The medium fills from above. Drainage takes dissolved salts with it.
         water += poured + rain;
-        if water > ceiling {
-            let drained = water - ceiling;
+        let drained = roots.soil.pour(poured + rain, (salt_load(&pool) - load).max(0.0));
+        if drained > 1e-12 {
             let lost = dissolved(&pool, water);
             pool.add_scaled(lost, -drained);
             for fe in &mut chelate {
-                *fe *= ceiling / water;
+                *fe *= 1.0 - drained / water;
             }
             r.n_leached += (lost.urea + lost.nh4 + lost.no3) * drained;
             r.drained_l += drained;
-            water = ceiling;
+            water -= drained;
         }
+        roots.soil.match_salt(salt_load(&pool));
 
         // 3. Nitrogen turnover in the medium and its acidity
         let warm = trapezoid(t_mean, 2.0, 28.0, 35.0, 50.0);
@@ -857,20 +873,33 @@ pub fn simulate(c: &Cultivation) -> CropResult {
         let sol = dissolved(&pool, water);
         let sol_n = sol.nh4 + sol.no3 + 0.3 * sol.urea;
         let ec = dissolved(&pool, capacity).ec();
-        let available = (water - wilting) / (capacity - wilting);
-        let water_factor = (available / 0.45).clamp(0.0, 1.0);
+        roots.breathe(t_mean);
+        // Standing water counts for the whole pot, otherwise what the roots can reach
+        let whole = (water - wilting) / (capacity - wilting);
+        let available = if whole > 1.0 { whole } else { roots.reachable() };
+        let activity = roots.activity();
+        let water_factor = (roots.reachable() / 0.45).clamp(0.0, 1.0);
         // Maas-Hoffman for pepper: ECe 1.5 dS/m, 14% per dS/m; pore water at
         // capacity is about twice as concentrated as the saturation extract
-        let salt_factor = (1.0 - 0.07 * (ec - 3.0).max(0.0)).max(0.05);
+        let salt_factor = (1.0 - 0.07 * (roots.ec() - 3.0).max(0.0)).max(0.05);
         let waterlogged = water > capacity * 1.08;
-        let air = if waterlogged { (1.0 - (water - capacity) / (props.porosity * v - capacity)).clamp(0.15, 1.0) } else { 1.0 };
-        let root_factor = air * trapezoid(ph, 3.4, 5.0, 8.0, 10.0).max(0.1);
+        // Roots without oxygen or already dead take up nothing. A healthy plant has about
+        // twice as many roots as its leaves need.
+        let absorbing = (activity.iter().sum::<f64>() / (ROOT_NEED * leaf_area)).min(1.0);
+        let root_factor = (absorbing * trapezoid(ph, 3.4, 5.0, 8.0, 10.0)).max(0.05);
+        // Ca and Fe enter mainly through young roots. In onion a mature zone delivered a
+        // third of the Ca of a young one (Cholewa & Peterson 2004).
+        let young_uptake = 0.33 + 0.67 * roots.young_share();
 
         // 5. Potential growth and transpiration
         let cover = c.plant.spacing_m2 * (1.0 - (-0.6 * leaf_area / c.plant.spacing_m2).exp());
         let demand_l = et0 * cover * 1.2;
-        let transpiration = (demand_l * water_factor * salt_factor * root_factor).min((water - wilting).max(0.0));
+        let wanted = (demand_l * water_factor * salt_factor * root_factor).min((water - wilting).max(0.0));
+        let transpiration = wanted - roots.soil.draw(wanted, &activity);
         water -= transpiration;
+        // A small pot can run dry before the evening; growth stops with the water
+        let wish = demand_l * water_factor * salt_factor * root_factor;
+        let water_factor = water_factor * if wish > 0.0 { transpiration / wish } else { 1.0 };
         r.transpired_l += transpiration;
 
         let factors = |t: &[f64; 6]| -> [f64; 6] {
@@ -909,7 +938,7 @@ pub fn simulate(c: &Cultivation) -> CropResult {
             offer(sol.k, 8.0 * (1.0 + sol.nh4 / 100.0)) * acid_block,
             1.0,
             offer(sol.mg, 5.0 * (1.0 + sol.k / 200.0 + sol.nh4 / 60.0 + sol.ca / 400.0)) * acid_block,
-            supply_fe.0.min(1.0),
+            supply_fe.0.min(1.0) * young_uptake,
         ];
         let mut taken = [0.0; 6];
         for i in [N, P, K, MG, FE] {
@@ -929,7 +958,8 @@ pub fn simulate(c: &Cultivation) -> CropResult {
         let k_over_ca = sol.k / sol.ca.max(1.0);
         let sap_ca = 120.0 * sol.ca / (sol.ca + 120.0) * acid_block
             / (1.0 + 0.25 * (k_over_ca - 1.0).clamp(0.0, 6.0))
-            / (1.0 + sol.nh4 / 80.0);
+            / (1.0 + sol.nh4 / 80.0)
+            * young_uptake;
         // (roots exclude a large excess)
         taken[CA] = (sap_ca * transpiration).min(0.5 * pool.ca).min(1.8 * TARGET[CA] * to_veg);
 
@@ -965,7 +995,12 @@ pub fn simulate(c: &Cultivation) -> CropResult {
         // 8. New dry matter; old leaves are shed
         veg += to_veg;
         fruit += to_fruit;
-        leaf_area += to_veg * 0.5 * SLA - leaf_area * 0.004;
+        // A plant short of water or roots invests more in roots, at the expense of leaves
+        let root_share = ROOT_SHARE * (1.0 + 0.7 * (1.0 - absorbing) + 0.3 * (1.0 - water_factor)).min(1.75);
+        leaf_area += to_veg * 0.5 * (1.0 - root_share) / (1.0 - ROOT_SHARE) * SLA - leaf_area * 0.004;
+        roots.soil.settle();
+        roots.soil.match_salt(salt_load(&pool));
+        roots.grow(to_veg * root_share, to_veg * ROOT_SHARE, RootClimate { temperature: t_mean, ph, ca: sol.ca });
 
         // 9. pH: base from water minus acid from N turnover, against the buffer
         let neutralised = ((8.4 - ph) / 1.0).clamp(0.0, 1.0);
@@ -995,6 +1030,7 @@ pub fn simulate(c: &Cultivation) -> CropResult {
             water_factor,
             salt_factor,
             root_factor,
+            roots: roots.summary(),
             transpiration_l: transpiration,
             uptake_mg: taken,
             leaf_area_m2: leaf_area,
@@ -1006,13 +1042,20 @@ pub fn simulate(c: &Cultivation) -> CropResult {
             fruit_ca: if to_fruit > 0.0 { fruit_ca } else { 0.0 },
             ber_risk,
         });
+        if at.contains(&day) {
+            views.push(roots.view());
+        }
     }
 
     r.ber_share = if fruit > 0.0 { ber_weighted / fruit } else { 0.0 };
     r.fruit_count = fruit / traits.fruit_dm / traits.fruit_g;
     r.healthy_yield_g = fruit / traits.fruit_dm * (1.0 - r.ber_share);
-    r
+    (r, views)
 }
 
+/// Share of new vegetative mass that goes into roots when nothing is lacking
+const ROOT_SHARE: f64 = 0.2;
+/// Active roots that cover the needs of the leaves (g per m² of leaf)
+const ROOT_NEED: f64 = 7.0;
 /// Specific leaf area (m²/g)
 pub const SLA: f64 = 0.022;
